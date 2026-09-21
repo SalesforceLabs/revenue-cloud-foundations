@@ -3,7 +3,7 @@
 > **Auto-generated** by `scripts/ai/generate_cci_reference.py` from `cumulusci.yml`.  
 > Do not edit manually — re-run the script after changing `cumulusci.yml`.
 
-**41 feature flags**, **86 configuration values**, **39 YAML anchors** under `project.custom`.
+**42 feature flags**, **88 configuration values**, **39 YAML anchors** under `project.custom`.
 
 ---
 
@@ -31,6 +31,7 @@ Boolean flags that gate task/flow execution via `when:` clauses.
 | `docgen` | `True` | 10 flow step(s) |
 | `dro` | `True` | 7 flow step(s) |
 | `einstein` | `True` | 3 flow step(s) |
+| `gfs` | `False` | 2 flow step(s) |
 | `guidedselling` | `True` | 5 flow step(s) |
 | `inapp` | `False` | 3 flow step(s) |
 | `large_stx` | `False` | 4 flow step(s) |
@@ -42,8 +43,8 @@ Boolean flags that gate task/flow execution via `when:` clauses.
 | `prm_pricing` | `True` | 14 flow step(s) |
 | `procedure_plan_definition_version_active` | `False` | — |
 | `procedureplans` | `True` | 6 flow step(s) |
-| `q3` | `False` | 13 flow step(s) |
-| `qb` | `True` | 40 flow step(s) |
+| `q3` | `False` | 15 flow step(s) |
+| `qb` | `True` | 42 flow step(s) |
 | `qbrix` | `False` | — |
 | `quantumbit` | `True` | 18 flow step(s) |
 | `rates` | `True` | 6 flow step(s) |
@@ -208,6 +209,11 @@ Boolean flags that gate task/flow execution via `when:` clauses.
 - `assign_feature_permission_sets` step 1 → `assign_permission_sets`
 - `assign_feature_permission_sets` step 2 → `assign_permission_sets`
 
+### `gfs` (default: `False`)
+
+- `prepare_product_data` step 4 → `insert_gfs_pcm_data`
+- `prepare_pricing_data` step 5 → `insert_gfs_pricing_data`
+
 ### `guidedselling` (default: `True`)
 
 - `prepare_guidedselling` step 1 → `assign_permission_sets`
@@ -316,8 +322,10 @@ Boolean flags that gate task/flow execution via `when:` clauses.
 ### `q3` (default: `False`)
 
 - `prepare_product_data` step 2 → `insert_q3_pcm_data`
+- `prepare_product_data` step 4 → `insert_gfs_pcm_data`
 - `prepare_pricing_data` step 3 → `delete_q3_pricing_data`
 - `prepare_pricing_data` step 4 → `insert_q3_pricing_data`
+- `prepare_pricing_data` step 5 → `insert_gfs_pricing_data`
 - `prepare_dro` step 3 → `insert_q3_dro_data_scratch`
 - `prepare_dro` step 4 → `insert_q3_dro_data_prod`
 - `prepare_billing` step 3 → `insert_q3_billing_data`
@@ -334,10 +342,12 @@ Boolean flags that gate task/flow execution via `when:` clauses.
 - `prepare_product_data` step 1 → `insert_quantumbit_pcm_data`
 - `prepare_product_data` step 2 → `insert_q3_pcm_data`
 - `prepare_product_data` step 3 → `insert_quantumbit_product_image_data`
+- `prepare_product_data` step 4 → `insert_gfs_pcm_data`
 - `prepare_pricing_data` step 1 → `delete_quantumbit_pricing_data`
 - `prepare_pricing_data` step 2 → `insert_quantumbit_pricing_data`
 - `prepare_pricing_data` step 3 → `delete_q3_pricing_data`
 - `prepare_pricing_data` step 4 → `insert_q3_pricing_data`
+- `prepare_pricing_data` step 5 → `insert_gfs_pricing_data`
 - `prepare_dro` step 2 → `insert_qb_dro_data`
 - `prepare_dro` step 3 → `insert_q3_dro_data_scratch`
 - `prepare_dro` step 4 → `insert_q3_dro_data_prod`
@@ -519,6 +529,8 @@ Non-boolean scalar values under `project.custom` used as YAML anchors for contex
 | `fulfillment_asset_context_base_reference` | `FulfillmentAssetContext__stdctx` |
 | `fulfillment_asset_context_default_mapping` | `FulfillAssetEntitiesMapping` |
 | `fulfillment_asset_context_name` | `RLM_FulfillmentAssetContext` |
+| `gfs_pcm_dataset` | `datasets/sfdmu/gfs/en-US/gfs-pcm` |
+| `gfs_pricing_dataset` | `datasets/sfdmu/gfs/en-US/gfs-pricing` |
 | `inapp_dataset` | `datasets/sfdmu/inapp` |
 | `locale` | `en_US` |
 | `prm_pricing_procedure_plan_overlay` | `datasets/procedure_plan_overlays/prm_pricing.json` |

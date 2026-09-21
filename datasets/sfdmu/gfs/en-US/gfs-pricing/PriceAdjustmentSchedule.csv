@@ -1,0 +1,4 @@
+AdjustmentMethod,CurrencyIsoCode,Description,EffectiveFrom,EffectiveTo,IsActive,Name,Pricebook2.Name,ScheduleType
+Range,USD,Multi-site volume tiers for the Guardian compliance program,2020-01-01,,true,Standard Price Adjustment Tier,Standard Price Book,Volume
+Range,USD,Attribute-driven uplifts on Guardian compliance services,2020-01-01,,true,Standard Attribute Based Adjustment,Standard Price Book,Attribute
+Range,USD,Bundled-service discounts inside the Guardian compliance program,2020-01-01,,true,Standard Bundle Based Adjustment,Standard Price Book,Bundle

@@ -1,0 +1,15 @@
+Code,Name,ParentProductClassification.Code,Status
+PC-GFS-ITM,Inspection Testing and Maintenance,,Active
+PC-GFS-SPRINKLER,Sprinkler System Service,PC-GFS-ITM,Active
+PC-GFS-ALARM,Fire Alarm System Service,PC-GFS-ITM,Active
+PC-GFS-PUMP,Fire Pump Service,PC-GFS-ITM,Active
+PC-GFS-EXTINGUISHER,Portable Extinguisher Service,PC-GFS-ITM,Active
+PC-GFS-EMLIGHT,Emergency Lighting Service,PC-GFS-ITM,Active
+PC-GFS-BACKFLOW,Backflow Prevention Service,PC-GFS-ITM,Active
+PC-GFS-KITCHEN,Kitchen Hood Suppression Service,PC-GFS-ITM,Active
+PC-GFS-SPECHAZ,Special Hazard Suppression Service,PC-GFS-ITM,Active
+PC-GFS-ERRCS,ERRCS and BDA Service,PC-GFS-ITM,Active
+PC-GFS-PROGRAM,Compliance Program Bundle,,Active
+PC-GFS-PROJECT,Project and Construction Service,,Active
+PC-GFS-DESIGN,Design and Engineering Service,PC-GFS-PROJECT,Active
+PC-GFS-EQUIPMENT,Fire Protection Equipment,,Active

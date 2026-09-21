@@ -1,0 +1,15 @@
+Catalog.Code,Code,Description,IsNavigational,Name,ParentCategory.Code,SortOrder
+CAT-GFS-ITM,PCAT-GFS-PROGRAM,,true,Compliance Programs,,1
+CAT-GFS-ITM,PCAT-GFS-WATER,,true,Water-Based Systems,,2
+CAT-GFS-ITM,PCAT-GFS-DETECT,,true,Detection and Notification,,3
+CAT-GFS-ITM,PCAT-GFS-SUPPR,,true,Suppression Systems,,4
+CAT-GFS-ITM,PCAT-GFS-PORT,,true,Portable and Life Safety,,5
+CAT-GFS-ITM,PCAT-GFS-PROG,,true,Program Services,,6
+CAT-GFS-PRJ,PCAT-GFS-DESIGN,,true,Design and Engineering,,1
+CAT-GFS-PRJ,PCAT-GFS-INSTALL,,true,Installation and Retrofit,,2
+CAT-GFS-PRJ,PCAT-GFS-TI,,true,Tenant Improvement,,3
+CAT-GFS-EQP,PCAT-GFS-EQ-SPR,,true,Sprinkler Components,,1
+CAT-GFS-EQP,PCAT-GFS-EQ-ALM,,true,Alarm Devices,,2
+CAT-GFS-EQP,PCAT-GFS-EQ-EXT,,true,Extinguishers and Cabinets,,3
+CAT-GFS-EQP,PCAT-GFS-EQ-AGT,,true,Suppression Agents,,4
+CAT-GFS-EQP,PCAT-GFS-EQ-BDA,,true,ERRCS Hardware,,5

@@ -3,7 +3,7 @@
 > **Auto-generated** by `scripts/ai/generate_cci_reference.py` from `cumulusci.yml`.  
 > Do not edit manually — re-run the script after changing `cumulusci.yml`.
 
-**286 tasks** across **10 groups**.
+**292 tasks** across **10 groups**.
 
 ---
 
@@ -129,7 +129,7 @@
 
 ## Data Management - Extract
 
-*24 task(s)*
+*26 task(s)*
 
 ### `export_bre_rule_library`
 
@@ -140,6 +140,30 @@
 **Options:**
 
 - `output_dir`: `datasets/bre/exports`
+
+---
+
+### `extract_gfs_pcm_data`
+
+**Description:** Extract gfs-pcm (product catalog) from org to CSV. Output in datasets/sfdmu/extractions/gfs-pcm/<timestamp>/processed/. Use run_post_process false to skip.
+
+**Class:** `tasks.rlm_sfdmu.ExtractSFDMUData`
+
+**Options:**
+
+- `pathtoexportjson`: `datasets/sfdmu/gfs/en-US/gfs-pcm`
+
+---
+
+### `extract_gfs_pricing_data`
+
+**Description:** Extract gfs-pricing from org to CSV. Output in datasets/sfdmu/extractions/gfs-pricing/<timestamp>/processed/. Use run_post_process false to skip.
+
+**Class:** `tasks.rlm_sfdmu.ExtractSFDMUData`
+
+**Options:**
+
+- `pathtoexportjson`: `datasets/sfdmu/gfs/en-US/gfs-pricing`
 
 ---
 
@@ -422,7 +446,33 @@
 
 ## Data Management - Idempotency
 
-*21 task(s)*
+*23 task(s)*
+
+### `test_gfs_pcm_idempotency`
+
+**Description:** Idempotency test for gfs-pcm (product catalog). Loads twice from source, asserts no new records.
+
+**Class:** `tasks.rlm_sfdmu.TestSFDMUIdempotency`
+
+**Options:**
+
+- `pathtoexportjson`: `datasets/sfdmu/gfs/en-US/gfs-pcm`
+- `use_extraction_roundtrip`: `False`
+
+---
+
+### `test_gfs_pricing_idempotency`
+
+**Description:** Idempotency test for gfs-pricing (load twice from source, assert no new records).
+
+**Class:** `tasks.rlm_sfdmu.TestSFDMUIdempotency`
+
+**Options:**
+
+- `pathtoexportjson`: `datasets/sfdmu/gfs/en-US/gfs-pricing`
+- `use_extraction_roundtrip`: `False`
+
+---
 
 ### `test_q3_billing_idempotency`
 
@@ -1281,7 +1331,7 @@
 
 ## Revenue Lifecycle Management
 
-*164 task(s)*
+*166 task(s)*
 
 ### `activate_agents`
 
@@ -2630,6 +2680,30 @@
 **Options:**
 
 - `pathtoexportjson`: `datasets/sfdmu/qb/en-US/qb-clm`
+
+---
+
+### `insert_gfs_pcm_data`
+
+**Description:** Insert Guardian Fire Services PCM (product catalog) Data
+
+**Class:** `tasks.rlm_sfdmu.LoadSFDMUData`
+
+**Options:**
+
+- `pathtoexportjson`: `datasets/sfdmu/gfs/en-US/gfs-pcm`
+
+---
+
+### `insert_gfs_pricing_data`
+
+**Description:** Insert Guardian Fire Services Pricing Data. Every object uses Upsert, so unlike the qb and q3 pricing plans there is no paired delete task to run first; reruns update in place.
+
+**Class:** `tasks.rlm_sfdmu.LoadSFDMUData`
+
+**Options:**
+
+- `pathtoexportjson`: `datasets/sfdmu/gfs/en-US/gfs-pricing`
 
 ---
 

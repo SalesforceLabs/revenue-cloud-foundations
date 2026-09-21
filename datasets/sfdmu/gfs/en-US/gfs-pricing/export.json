@@ -1,0 +1,73 @@
+{
+  "objects": [
+    {
+      "query": "SELECT Id, StockKeepingUnit FROM Product2 WHERE StockKeepingUnit LIKE 'GFS-%' ORDER BY StockKeepingUnit ASC",
+      "operation": "Readonly",
+      "externalId": "StockKeepingUnit"
+    },
+    {
+      "query": "SELECT Id, Name, SellingModelType FROM ProductSellingModel ORDER BY Name ASC, SellingModelType ASC",
+      "operation": "Readonly",
+      "externalId": "Name;SellingModelType"
+    },
+    {
+      "query": "SELECT Code, Id FROM AttributeDefinition ORDER BY Code ASC",
+      "operation": "Readonly",
+      "externalId": "Code"
+    },
+    {
+      "query": "SELECT Id, Name FROM Pricebook2 ORDER BY Name ASC",
+      "operation": "Readonly",
+      "externalId": "Name"
+    },
+    {
+      "query": "SELECT Id, Name FROM CostBook ORDER BY Name ASC",
+      "operation": "Readonly",
+      "externalId": "Name"
+    },
+    {
+      "$comment": "One schedule per type, reusing the rows Revenue Cloud seeds against the Standard Price Book. Upsert on the direct-field Name matches them rather than creating duplicates; the Volume schedule ships inactive, so this activates it.",
+      "query": "SELECT AdjustmentMethod, CurrencyIsoCode, Description, EffectiveFrom, EffectiveTo, Id, IsActive, Name, Pricebook2Id, ScheduleType FROM PriceAdjustmentSchedule WHERE ContractId = NULL ORDER BY Name ASC",
+      "operation": "Upsert",
+      "externalId": "Name"
+    },
+    {
+      "query": "SELECT CurrencyIsoCode, Id, IsActive, IsDerived, Pricebook2Id, Product2Id, ProductSellingModelId, UnitPrice, Product2.StockKeepingUnit, ProductSellingModel.Name FROM PricebookEntry WHERE Product2.StockKeepingUnit LIKE 'GFS-%' ORDER BY Product2.StockKeepingUnit ASC, ProductSellingModel.Name ASC",
+      "operation": "Upsert",
+      "externalId": "Product2.StockKeepingUnit;ProductSellingModel.Name;CurrencyIsoCode"
+    },
+    {
+      "query": "SELECT Cost, CostBookId, CurrencyIsoCode, Description, EffectiveFrom, EffectiveTo, Id, ProductId, CostBook.Name, Product.StockKeepingUnit FROM CostBookEntry WHERE Product.StockKeepingUnit LIKE 'GFS-%' ORDER BY Product.StockKeepingUnit ASC",
+      "operation": "Upsert",
+      "externalId": "CostBook.Name;Product.StockKeepingUnit;CurrencyIsoCode"
+    },
+    {
+      "query": "SELECT AdjustmentType, CurrencyIsoCode, EffectiveFrom, EffectiveTo, Id, LowerBound, PriceAdjustmentScheduleId, Product2Id, ProductSellingModelId, ScheduleType, SellingModelType, TierType, TierValue, UpperBound, PriceAdjustmentSchedule.Name, Product2.StockKeepingUnit, ProductSellingModel.Name FROM PriceAdjustmentTier WHERE Product2.StockKeepingUnit LIKE 'GFS-%' ORDER BY Product2.StockKeepingUnit ASC, LowerBound ASC",
+      "operation": "Upsert",
+      "externalId": "PriceAdjustmentSchedule.Name;Product2.StockKeepingUnit;ProductSellingModel.Name;TierType;LowerBound;CurrencyIsoCode"
+    },
+    {
+      "query": "SELECT Id, Name FROM AttributeBasedAdjRule WHERE Name LIKE 'GFS %' ORDER BY Name ASC",
+      "operation": "Upsert",
+      "externalId": "Name"
+    },
+    {
+      "query": "SELECT AttributeBasedAdjRuleId, AttributeDefinitionId, BooleanValue, DateValue, DateTimeValue, DoubleValue, Id, IntegerValue, Operator, ProductId, StringValue, AttributeBasedAdjRule.Name, AttributeDefinition.Code, Product.StockKeepingUnit FROM AttributeAdjustmentCondition WHERE AttributeBasedAdjRule.Name LIKE 'GFS %' ORDER BY AttributeBasedAdjRule.Name ASC, AttributeDefinition.Code ASC",
+      "operation": "Upsert",
+      "externalId": "AttributeBasedAdjRule.Name;AttributeDefinition.Code;Product.StockKeepingUnit"
+    },
+    {
+      "query": "SELECT AdjustmentType, AdjustmentValue, AttributeBasedAdjRuleId, AttributeCount, CurrencyIsoCode, EffectiveFrom, EffectiveTo, Id, PriceAdjustmentScheduleId, ProductId, ProductSellingModelId, ScheduleType, SellingModelType, AttributeBasedAdjRule.Name, PriceAdjustmentSchedule.Name, Product.StockKeepingUnit, ProductSellingModel.Name FROM AttributeBasedAdjustment WHERE AttributeBasedAdjRule.Name LIKE 'GFS %' ORDER BY AttributeBasedAdjRule.Name ASC, Product.StockKeepingUnit ASC",
+      "operation": "Upsert",
+      "externalId": "AttributeBasedAdjRule.Name;PriceAdjustmentSchedule.Name;Product.StockKeepingUnit;ProductSellingModel.Name;CurrencyIsoCode"
+    },
+    {
+      "query": "SELECT AdjustmentType, AdjustmentValue, CurrencyIsoCode, EffectiveFrom, EffectiveTo, Id, Name, ParentProductId, ParentProductSellingModelId, PriceAdjustmentScheduleId, ProductId, ProductSellingModelId, RootBundleId, RootProductSellingModelId, ScheduleType, SellingModelType, PriceAdjustmentSchedule.Name, Product.StockKeepingUnit, ParentProduct.StockKeepingUnit, RootBundle.StockKeepingUnit, ProductSellingModel.Name, ParentProductSellingModel.Name, RootProductSellingModel.Name FROM BundleBasedAdjustment WHERE RootBundle.StockKeepingUnit LIKE 'GFS-%' ORDER BY Product.StockKeepingUnit ASC",
+      "operation": "Upsert",
+      "externalId": "PriceAdjustmentSchedule.Name;Product.StockKeepingUnit;ParentProduct.StockKeepingUnit;RootBundle.StockKeepingUnit;ProductSellingModel.Name;ParentProductSellingModel.Name;RootProductSellingModel.Name;CurrencyIsoCode"
+    }
+  ],
+  "apiVersion": "67.0",
+  "excludeIdsFromCSVFiles": "true",
+  "orgs": []
+}

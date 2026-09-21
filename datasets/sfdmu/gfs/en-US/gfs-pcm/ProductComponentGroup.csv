@@ -1,0 +1,19 @@
+Code,Description,MaxBundleComponents,MinBundleComponents,Name,ParentGroup.Code,ParentProduct.StockKeepingUnit,Sequence
+PCG-GFS-WATER,,4,0,Water-Based Systems,,GFS-BDL-CMPL,1
+PCG-GFS-DETECT,,2,0,Detection and Notification,,GFS-BDL-CMPL,2
+PCG-GFS-SUPPR,,2,0,Suppression Systems,,GFS-BDL-CMPL,3
+PCG-GFS-PORT,,3,0,Portable and Life Safety,,GFS-BDL-CMPL,4
+PCG-GFS-PROG,,3,1,Program Services,,GFS-BDL-CMPL,5
+PCG-GFS-NATL-SITE,,1,1,Site Compliance Programs,,GFS-BDL-NATL,1
+PCG-GFS-INS-DESIGN,,3,0,Design and Engineering,,GFS-BDL-INSTALL,1
+PCG-GFS-INS-LABOR,,5,1,Installation Labor,,GFS-BDL-INSTALL,2
+PCG-GFS-INS-MATERIAL,,7,0,Materials and Equipment,,GFS-BDL-INSTALL,3
+PCG-GFS-INS-CLOSE,,2,1,Commissioning and Closeout,,GFS-BDL-INSTALL,4
+PCG-GFS-RET-DESIGN,,3,0,Design and Code Review,,GFS-BDL-RETRO,1
+PCG-GFS-RET-LABOR,,5,1,Retrofit Labor,,GFS-BDL-RETRO,2
+PCG-GFS-RET-IMPAIR,,1,1,Impairment Management,,GFS-BDL-RETRO,3
+PCG-GFS-RET-CLOSE,,2,1,Commissioning and Closeout,,GFS-BDL-RETRO,4
+PCG-GFS-TI-WORK,,3,1,Tenant Improvement Work,,GFS-BDL-TI,1
+PCG-GFS-TI-CLOSE,,2,0,Documentation,,GFS-BDL-TI,2
+PCG-GFS-CLN-EQUIP,,3,1,Suppression Equipment,,GFS-BDL-CLEAN,1
+PCG-GFS-CLN-LABOR,,2,1,Installation and Acceptance,,GFS-BDL-CLEAN,2

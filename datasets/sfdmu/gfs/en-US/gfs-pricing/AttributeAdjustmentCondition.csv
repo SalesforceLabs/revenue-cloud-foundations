@@ -1,0 +1,9 @@
+$$AttributeBasedAdjRule.Name$AttributeDefinition.Code$Product.StockKeepingUnit,AttributeBasedAdjRule.Name,AttributeDefinition.Code,BooleanValue,DateValue,DateTimeValue,DoubleValue,IntegerValue,Operator,Product.StockKeepingUnit,StringValue
+GFS Sprinkler Ordinary Hazard II;ATTR-GFS-HAZARD;GFS-ITM-SPR,GFS Sprinkler Ordinary Hazard II,ATTR-GFS-HAZARD,,,,,,equals,GFS-ITM-SPR,Ordinary Group II
+GFS Sprinkler Extra Hazard I;ATTR-GFS-HAZARD;GFS-ITM-SPR,GFS Sprinkler Extra Hazard I,ATTR-GFS-HAZARD,,,,,,equals,GFS-ITM-SPR,Extra Group I
+GFS Sprinkler Extra Hazard II;ATTR-GFS-HAZARD;GFS-ITM-SPR,GFS Sprinkler Extra Hazard II,ATTR-GFS-HAZARD,,,,,,equals,GFS-ITM-SPR,Extra Group II
+GFS Alarm Quarterly Frequency;ATTR-GFS-FREQ;GFS-ITM-ALM,GFS Alarm Quarterly Frequency,ATTR-GFS-FREQ,,,,,,equals,GFS-ITM-ALM,Quarterly
+GFS Alarm Semi-Annual Frequency;ATTR-GFS-FREQ;GFS-ITM-ALM,GFS Alarm Semi-Annual Frequency,ATTR-GFS-FREQ,,,,,,equals,GFS-ITM-ALM,Semi-Annual
+GFS Extinguisher Class K;ATTR-GFS-EXTCLASS;GFS-ITM-EXT,GFS Extinguisher Class K,ATTR-GFS-EXTCLASS,,,,,,equals,GFS-ITM-EXT,Class K
+GFS Healthcare Occupancy Program;ATTR-GFS-OCCUPANCY;GFS-BDL-CMPL,GFS Healthcare Occupancy Program,ATTR-GFS-OCCUPANCY,,,,,,equals,GFS-BDL-CMPL,Healthcare
+GFS Data Center Occupancy Program;ATTR-GFS-OCCUPANCY;GFS-BDL-CMPL,GFS Data Center Occupancy Program,ATTR-GFS-OCCUPANCY,,,,,,equals,GFS-BDL-CMPL,Data Center

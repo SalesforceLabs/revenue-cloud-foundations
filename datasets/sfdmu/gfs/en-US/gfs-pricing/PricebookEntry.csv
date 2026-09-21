@@ -1,0 +1,50 @@
+$$Product2.StockKeepingUnit$ProductSellingModel.Name$CurrencyIsoCode,CurrencyIsoCode,IsActive,IsDerived,Pricebook2.Name,Product2.StockKeepingUnit,ProductSellingModel.$$Name$SellingModelType,UnitPrice
+GFS-BDL-CMPL;Term Annual;USD,USD,true,false,Standard Price Book,GFS-BDL-CMPL,Term Annual;TermDefined,2500
+GFS-BDL-NATL;Term Annual;USD,USD,true,false,Standard Price Book,GFS-BDL-NATL,Term Annual;TermDefined,15000
+GFS-BDL-INSTALL;One-Time;USD,USD,true,false,Standard Price Book,GFS-BDL-INSTALL,One-Time;OneTime,0
+GFS-BDL-RETRO;One-Time;USD,USD,true,false,Standard Price Book,GFS-BDL-RETRO,One-Time;OneTime,0
+GFS-BDL-TI;One-Time;USD,USD,true,false,Standard Price Book,GFS-BDL-TI,One-Time;OneTime,0
+GFS-BDL-CLEAN;One-Time;USD,USD,true,false,Standard Price Book,GFS-BDL-CLEAN,One-Time;OneTime,0
+GFS-ITM-SPR;Term Annual;USD,USD,true,false,Standard Price Book,GFS-ITM-SPR,Term Annual;TermDefined,4800
+GFS-ITM-STP;Term Annual;USD,USD,true,false,Standard Price Book,GFS-ITM-STP,Term Annual;TermDefined,1200
+GFS-ITM-PMP;Term Annual;USD,USD,true,false,Standard Price Book,GFS-ITM-PMP,Term Annual;TermDefined,3600
+GFS-ITM-BFP;Term Annual;USD,USD,true,false,Standard Price Book,GFS-ITM-BFP,Term Annual;TermDefined,450
+GFS-ITM-ALM;Term Annual;USD,USD,true,false,Standard Price Book,GFS-ITM-ALM,Term Annual;TermDefined,5400
+GFS-ITM-BDA;Term Annual;USD,USD,true,false,Standard Price Book,GFS-ITM-BDA,Term Annual;TermDefined,2400
+GFS-ITM-SPH;Term Annual;USD,USD,true,false,Standard Price Book,GFS-ITM-SPH,Term Annual;TermDefined,3200
+GFS-ITM-KIT;Term Annual;USD,USD,true,false,Standard Price Book,GFS-ITM-KIT,Term Annual;TermDefined,1800
+GFS-ITM-EXT;Term Annual;USD,USD,true,false,Standard Price Book,GFS-ITM-EXT,Term Annual;TermDefined,1450
+GFS-ITM-EML;Term Annual;USD,USD,true,false,Standard Price Book,GFS-ITM-EML,Term Annual;TermDefined,1100
+GFS-ITM-SEC;Term Annual;USD,USD,true,false,Standard Price Book,GFS-ITM-SEC,Term Annual;TermDefined,2600
+GFS-ITM-5YR;One-Time;USD,USD,true,false,Standard Price Book,GFS-ITM-5YR,One-Time;OneTime,8500
+GFS-SVC-DOC;Term Annual;USD,USD,true,false,Standard Price Book,GFS-SVC-DOC,Term Annual;TermDefined,1200
+GFS-SVC-DEF;Term Annual;USD,USD,true,false,Standard Price Book,GFS-SVC-DEF,Term Annual;TermDefined,5000
+GFS-SVC-SLA;Term Annual;USD,USD,true,false,Standard Price Book,GFS-SVC-SLA,Term Annual;TermDefined,3600
+GFS-PRJ-DSGN;One-Time;USD,USD,true,false,Standard Price Book,GFS-PRJ-DSGN,One-Time;OneTime,12000
+GFS-PRJ-HYDR;One-Time;USD,USD,true,false,Standard Price Book,GFS-PRJ-HYDR,One-Time;OneTime,6500
+GFS-PRJ-PRMT;One-Time;USD,USD,true,false,Standard Price Book,GFS-PRJ-PRMT,One-Time;OneTime,3500
+GFS-PRJ-SPR;One-Time;USD,USD,true,false,Standard Price Book,GFS-PRJ-SPR,One-Time;OneTime,85000
+GFS-PRJ-ALM;One-Time;USD,USD,true,false,Standard Price Book,GFS-PRJ-ALM,One-Time;OneTime,62000
+GFS-PRJ-SPH;One-Time;USD,USD,true,false,Standard Price Book,GFS-PRJ-SPH,One-Time;OneTime,48000
+GFS-PRJ-BDA;One-Time;USD,USD,true,false,Standard Price Book,GFS-PRJ-BDA,One-Time;OneTime,38000
+GFS-PRJ-SEC;One-Time;USD,USD,true,false,Standard Price Book,GFS-PRJ-SEC,One-Time;OneTime,27000
+GFS-PRJ-IMPR;One-Time;USD,USD,true,false,Standard Price Book,GFS-PRJ-IMPR,One-Time;OneTime,9500
+GFS-PRJ-ACPT;One-Time;USD,USD,true,false,Standard Price Book,GFS-PRJ-ACPT,One-Time;OneTime,7500
+GFS-PRJ-ASBL;One-Time;USD,USD,true,false,Standard Price Book,GFS-PRJ-ASBL,One-Time;OneTime,3200
+GFS-EQ-SPKR-PEND;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-SPKR-PEND,One-Time;OneTime,18
+GFS-EQ-SPKR-UPR;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-SPKR-UPR,One-Time;OneTime,16
+GFS-EQ-VALVE-RISER;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-VALVE-RISER,One-Time;OneTime,2400
+GFS-EQ-FDC;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-FDC,One-Time;OneTime,1450
+GFS-EQ-FACP;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-FACP,One-Time;OneTime,6800
+GFS-EQ-SMOKE;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-SMOKE,One-Time;OneTime,92
+GFS-EQ-HEAT;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-HEAT,One-Time;OneTime,78
+GFS-EQ-PULL;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-PULL,One-Time;OneTime,115
+GFS-EQ-HORN;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-HORN,One-Time;OneTime,135
+GFS-EQ-EXT-ABC;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-EXT-ABC,One-Time;OneTime,85
+GFS-EQ-EXT-K;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-EXT-K,One-Time;OneTime,210
+GFS-EQ-EXT-CA;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-EXT-CA,One-Time;OneTime,395
+GFS-EQ-CAB;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-CAB,One-Time;OneTime,240
+GFS-EQ-AGENT-CYL;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-AGENT-CYL,One-Time;OneTime,7200
+GFS-EQ-NOZZLE;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-NOZZLE,One-Time;OneTime,320
+GFS-EQ-BDA-AMP;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-BDA-AMP,One-Time;OneTime,14500
+GFS-EQ-BDA-DAS;One-Time;USD,USD,true,false,Standard Price Book,GFS-EQ-BDA-DAS,One-Time;OneTime,850

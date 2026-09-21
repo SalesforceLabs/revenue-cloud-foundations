@@ -1,0 +1,128 @@
+# gfs-pricing Data Plan
+
+Pricing for the **Guardian Fire Services** catalog. Load
+[gfs-pcm](../gfs-pcm/README.md) first — every writable object here resolves its
+lookups by SKU, attribute code or selling-model name against records that plan
+creates.
+
+```bash
+cci task run insert_gfs_pricing_data --org <alias>
+cci task run test_gfs_pricing_idempotency --org <alias>
+```
+
+Unlike `qb-pricing` and `q3-pricing`, **there is no paired delete task.** Those
+plans use `Insert` for the adjustment objects and need the records cleared
+first; every object here is `Upsert`, so a rerun updates in place.
+
+## Refresh the decision tables after loading
+
+Loading this plan is not enough on its own. Salesforce Pricing evaluates
+adjustments through decision tables, and until those are rebuilt the engine
+still prices from the pre-load snapshot — quotes come back at list price with no
+error anywhere to explain why. A full `prepare_rlm_org` build already handles
+this (`refresh_all_decision_tables` runs later in the flow), but a standalone
+load does not:
+
+```bash
+cci task run insert_gfs_pricing_data --org <alias>
+cci task run refresh_dt_default_pricing --org <alias>   # required after a standalone load
+cci task run check_decision_table_freshness --org <alias>
+```
+
+`refresh_dt_default_pricing` covers the four tables this plan feeds:
+`Attribute_Based_Adjustment_Decision_Table`,
+`Bundle_Based_Adjustment_Decision_Table`,
+`Price_Adjustment_Tier_Decision_Table` and
+`Tiered_Adjustment_Tier_Decision_Table`. Refreshes are queued asynchronously and
+take roughly a minute to land.
+
+## What each layer prices
+
+| Layer | Objects | Behavior |
+|-------|---------|----------|
+| List price and margin | `PricebookEntry`, `CostBookEntry` | One entry per SKU and selling model in the Standard Price Book, with a cost entry behind it so margin shows on the quote. |
+| Multi-site volume | `PriceAdjustmentSchedule` `Standard Price Adjustment Tier`, `PriceAdjustmentTier` | Five tiers on `GFS-BDL-CMPL`: list up to 9 sites, then 5%, 10%, 15% and 20% off at 10, 25, 50 and 100. This is what makes `GFS-BDL-NATL` worth quoting as one line. |
+| Attribute uplift | `AttributeBasedAdjRule`, `AttributeAdjustmentCondition`, `AttributeBasedAdjustment` | Eight rules: sprinkler hazard class, alarm inspection frequency, extinguisher class, and healthcare or data-center occupancy on the program bundle. All are uplifts, so their values are negative — see the sign convention below. |
+| Bundled-service discount | `BundleBasedAdjustment` | Backflow certification, emergency lighting and standpipe testing are discounted when bought inside `GFS-BDL-CMPL` rather than standalone. |
+
+`Pricebook2`, `CostBook`, `Product2`, `ProductSellingModel` and
+`AttributeDefinition` are `Readonly`: they resolve from the target org and are
+never written. The plan prices into the **Standard Price Book** and **Standard
+Cost Book** that Revenue Cloud already provides.
+
+## Sign convention: positive is a discount
+
+`AdjustmentType` offers only `Percentage`, `Amount` and `Override` — there is no
+markup type. A **positive** `Percentage` reduces the price and a **negative**
+one raises it, on `AttributeBasedAdjustment`, `BundleBasedAdjustment` and
+`PriceAdjustmentTier` alike. So in this plan:
+
+| Intent | Object | Sign | Verified |
+|--------|--------|------|----------|
+| Hazard, frequency, extinguisher-class and occupancy **uplifts** | `AttributeBasedAdjustment` | negative | `GFS-ITM-SPR` at Extra Group II: 4800 → 6480 (+35%); `GFS-BDL-CMPL` at Healthcare: 2500 → 2800 (+12%) |
+| Multi-site volume **discounts** | `PriceAdjustmentTier` | positive | `GFS-BDL-CMPL` at qty 1/10/25/50/100: 2500 / 2375 / 2250 / 2125 / 2000 |
+| Bundled-service **discounts** | `BundleBasedAdjustment` | positive | `GFS-ITM-BFP` inside the program bundle: 450 → 360 (−20%) |
+
+Getting the sign backwards fails silently: the adjustment applies cleanly, just
+in the wrong direction. Check a priced quote rather than trusting the records.
+
+## Plan-specific constraints
+
+Three platform validations shaped this plan:
+
+- **`AttributeAdjustmentCondition` accepts only the `equals` operator.** Range
+  conditions such as a device-count band are not expressible here, so each rule
+  matches one discrete picklist value. Correspondingly, exactly one attribute
+  per product carries `IsPriceImpacting=true` on its
+  `ProductAttributeDefinition` — an `AttributeBasedAdjustment` requires a
+  condition for *every* price-impacting attribute on the product, so marking
+  more would demand rules this plan does not define.
+- **`PriceAdjustmentSchedule.EffectiveFrom` must precede every child tier and
+  adjustment.** The schedules are dated `2020-01-01` so adding a tier with an
+  earlier date than planned cannot break the parent.
+- **`BundleBasedAdjustment.AdjustmentValue` must be 100 or less and is
+  expressed as a positive magnitude.** The `AdjustmentType` carries the
+  direction; a negative percentage is rejected.
+
+<!-- generate_plan_readme:begin -->
+<!-- Generated by scripts/ai/generate_plan_readme.py from export.json + CSVs.
+     Regenerate with the same command after changing this plan's objects,
+     operations, or externalIds rather than hand-editing this block — content
+     outside these markers (narrative sections) is preserved on regeneration. -->
+
+## Objects
+
+| # | Object | Pass | Operation | External ID | Records |
+|---|--------|------|-----------|-------------|---------|
+| 1 | Product2 | 1 | Readonly | StockKeepingUnit | — |
+| 2 | ProductSellingModel | 1 | Readonly | Name;SellingModelType | — |
+| 3 | AttributeDefinition | 1 | Readonly | Code | — |
+| 4 | Pricebook2 | 1 | Readonly | Name | — |
+| 5 | CostBook | 1 | Readonly | Name | — |
+| 6 | PriceAdjustmentSchedule | 1 | Upsert | Name | 3 |
+| 7 | PricebookEntry | 1 | Upsert | Product2.StockKeepingUnit;ProductSellingModel.Name;CurrencyIsoCode | 49 |
+| 8 | CostBookEntry | 1 | Upsert | CostBook.Name;Product.StockKeepingUnit;CurrencyIsoCode | 45 |
+| 9 | PriceAdjustmentTier | 1 | Upsert | PriceAdjustmentSchedule.Name;Product2.StockKeepingUnit;ProductSellingModel.Name;TierType;LowerBound;CurrencyIsoCode | 5 |
+| 10 | AttributeBasedAdjRule | 1 | Upsert | Name | 8 |
+| 11 | AttributeAdjustmentCondition | 1 | Upsert | AttributeBasedAdjRule.Name;AttributeDefinition.Code;Product.StockKeepingUnit | 8 |
+| 12 | AttributeBasedAdjustment | 1 | Upsert | AttributeBasedAdjRule.Name;PriceAdjustmentSchedule.Name;Product.StockKeepingUnit;ProductSellingModel.Name;CurrencyIsoCode | 8 |
+| 13 | BundleBasedAdjustment | 1 | Upsert | PriceAdjustmentSchedule.Name;Product.StockKeepingUnit;ParentProduct.StockKeepingUnit;RootBundle.StockKeepingUnit;ProductSellingModel.Name;ParentProductSellingModel.Name;RootProductSellingModel.Name;CurrencyIsoCode | 3 |
+
+## Required source CSVs
+
+<!-- Only CSVs a live-writable declaration must load. A source-free declaration's CSV
+     is not required and is omitted here even if one ships: a Readonly/Delete object
+     resolves from the target org, and an excluded object is skipped entirely before
+     load. -->
+
+```
+PriceAdjustmentSchedule.csv              # 3 records
+PricebookEntry.csv                       # 49 records
+CostBookEntry.csv                        # 45 records
+PriceAdjustmentTier.csv                  # 5 records
+AttributeBasedAdjRule.csv                # 8 records
+AttributeAdjustmentCondition.csv         # 8 records
+AttributeBasedAdjustment.csv             # 8 records
+BundleBasedAdjustment.csv                # 3 records
+```
+<!-- generate_plan_readme:end -->

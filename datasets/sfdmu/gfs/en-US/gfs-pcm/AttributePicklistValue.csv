@@ -1,0 +1,47 @@
+Abbreviation,Code,DisplayValue,IsDefault,Name,Picklist.Name,Sequence,Status,Value
+,GFS-FREQ-Q,Quarterly,false,Quarterly,GFS Inspection Frequency Picklist,1,Active,Quarterly
+,GFS-FREQ-SA,Semi-Annual,false,Semi-Annual,GFS Inspection Frequency Picklist,2,Active,Semi-Annual
+,GFS-FREQ-A,Annual,true,Annual,GFS Inspection Frequency Picklist,3,Active,Annual
+,GFS-FREQ-5,5-Year,false,5-Year,GFS Inspection Frequency Picklist,4,Active,5-Year
+,GFS-SYS-WET,Wet,true,Wet,GFS Sprinkler System Type Picklist,1,Active,Wet
+,GFS-SYS-DRY,Dry,false,Dry,GFS Sprinkler System Type Picklist,2,Active,Dry
+,GFS-SYS-PRE,Pre-Action,false,Pre-Action,GFS Sprinkler System Type Picklist,3,Active,Pre-Action
+,GFS-SYS-DEL,Deluge,false,Deluge,GFS Sprinkler System Type Picklist,4,Active,Deluge
+,GFS-HAZ-LT,Light,true,Light,GFS Hazard Class Picklist,1,Active,Light
+,GFS-HAZ-O1,Ordinary Group I,false,Ordinary Group I,GFS Hazard Class Picklist,2,Active,Ordinary Group I
+,GFS-HAZ-O2,Ordinary Group II,false,Ordinary Group II,GFS Hazard Class Picklist,3,Active,Ordinary Group II
+,GFS-HAZ-E1,Extra Group I,false,Extra Group I,GFS Hazard Class Picklist,4,Active,Extra Group I
+,GFS-HAZ-E2,Extra Group II,false,Extra Group II,GFS Hazard Class Picklist,5,Active,Extra Group II
+,GFS-OCC-OFF,Commercial Office,true,Commercial Office,GFS Occupancy Type Picklist,1,Active,Commercial Office
+,GFS-OCC-HC,Healthcare,false,Healthcare,GFS Occupancy Type Picklist,2,Active,Healthcare
+,GFS-OCC-DC,Data Center,false,Data Center,GFS Occupancy Type Picklist,3,Active,Data Center
+,GFS-OCC-WH,Warehouse,false,Warehouse,GFS Occupancy Type Picklist,4,Active,Warehouse
+,GFS-OCC-IND,Industrial,false,Industrial,GFS Occupancy Type Picklist,5,Active,Industrial
+,GFS-OCC-EDU,Education,false,Education,GFS Occupancy Type Picklist,6,Active,Education
+,GFS-OCC-ASM,Assembly,false,Assembly,GFS Occupancy Type Picklist,7,Active,Assembly
+,GFS-PMP-ELEC,Electric,true,Electric,GFS Pump Driver Picklist,1,Active,Electric
+,GFS-PMP-DSL,Diesel,false,Diesel,GFS Pump Driver Picklist,2,Active,Diesel
+,GFS-AGT-FM200,FM-200,true,FM-200,GFS Suppression Agent Picklist,1,Active,FM-200
+,GFS-AGT-FK,FK-5-1-12,false,FK-5-1-12,GFS Suppression Agent Picklist,2,Active,FK-5-1-12
+,GFS-AGT-INERT,Inert Gas,false,Inert Gas,GFS Suppression Agent Picklist,3,Active,Inert Gas
+,GFS-AGT-CO2,Carbon Dioxide,false,Carbon Dioxide,GFS Suppression Agent Picklist,4,Active,Carbon Dioxide
+,GFS-AGT-FOAM,Foam,false,Foam,GFS Suppression Agent Picklist,5,Active,Foam
+,GFS-AGT-MIST,Water Mist Hybrid,false,Water Mist Hybrid,GFS Suppression Agent Picklist,6,Active,Water Mist Hybrid
+,GFS-EXT-A,Class A,false,Class A,GFS Extinguisher Class Picklist,1,Active,Class A
+,GFS-EXT-BC,Class BC,false,Class BC,GFS Extinguisher Class Picklist,2,Active,Class BC
+,GFS-EXT-ABC,Class ABC,true,Class ABC,GFS Extinguisher Class Picklist,3,Active,Class ABC
+,GFS-EXT-K,Class K,false,Class K,GFS Extinguisher Class Picklist,4,Active,Class K
+,GFS-EXT-D,Class D,false,Class D,GFS Extinguisher Class Picklist,5,Active,Class D
+,GFS-EXT-CA,Clean Agent,false,Clean Agent,GFS Extinguisher Class Picklist,6,Active,Clean Agent
+,GFS-NFPA-10,NFPA 10,false,NFPA 10,GFS NFPA Standard Picklist,1,Active,NFPA 10
+,GFS-NFPA-12,NFPA 12,false,NFPA 12,GFS NFPA Standard Picklist,2,Active,NFPA 12
+,GFS-NFPA-14,NFPA 14,false,NFPA 14,GFS NFPA Standard Picklist,3,Active,NFPA 14
+,GFS-NFPA-25,NFPA 25,true,NFPA 25,GFS NFPA Standard Picklist,4,Active,NFPA 25
+,GFS-NFPA-72,NFPA 72,false,NFPA 72,GFS NFPA Standard Picklist,5,Active,NFPA 72
+,GFS-NFPA-96,NFPA 96,false,NFPA 96,GFS NFPA Standard Picklist,6,Active,NFPA 96
+,GFS-NFPA-101,NFPA 101,false,NFPA 101,GFS NFPA Standard Picklist,7,Active,NFPA 101
+,GFS-NFPA-2001,NFPA 2001,false,NFPA 2001,GFS NFPA Standard Picklist,8,Active,NFPA 2001
+,GFS-NFPA-1225,NFPA 1225,false,NFPA 1225,GFS NFPA Standard Picklist,9,Active,NFPA 1225
+,GFS-SLA-NBD,Next Business Day,true,Next Business Day,GFS Response SLA Picklist,1,Active,Next Business Day
+,GFS-SLA-4H,Four Hour,false,Four Hour,GFS Response SLA Picklist,2,Active,Four Hour
+,GFS-SLA-24,24x7 Emergency,false,24x7 Emergency,GFS Response SLA Picklist,3,Active,24x7 Emergency

@@ -1,0 +1,10 @@
+DataType,Description,Name,Code,Status
+Text,,GFS Inspection Frequency Picklist,GFS Inspection Frequency Picklist,Active
+Text,,GFS Sprinkler System Type Picklist,GFS Sprinkler System Type Picklist,Active
+Text,,GFS Hazard Class Picklist,GFS Hazard Class Picklist,Active
+Text,,GFS Occupancy Type Picklist,GFS Occupancy Type Picklist,Active
+Text,,GFS Pump Driver Picklist,GFS Pump Driver Picklist,Active
+Text,,GFS Suppression Agent Picklist,GFS Suppression Agent Picklist,Active
+Text,,GFS Extinguisher Class Picklist,GFS Extinguisher Class Picklist,Active
+Text,,GFS NFPA Standard Picklist,GFS NFPA Standard Picklist,Active
+Text,,GFS Response SLA Picklist,GFS Response SLA Picklist,Active

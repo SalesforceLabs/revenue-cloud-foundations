@@ -134,6 +134,7 @@ project:
     # ── Data & UX ──────────────────────────────────────────────────────────────
     qb: true                  # QuantumBit data
     q3: false                 # Q3 data
+    gfs: false                # Guardian Fire Services data (fire and life safety vertical)
     quantumbit: true          # QuantumBit app deployment
     product_dataset: qb       # Default product dataset
     ux: true                  # Assemble and deploy dynamic UX (set false to skip prepare_ux entirely)
@@ -628,6 +629,9 @@ project:
     q3_tax_dataset: &q3_tax_dataset "datasets/sfdmu/q3/en-US/q3-tax"                                                 # Q3 tax data
     q3_rating_dataset: &q3_rating_dataset "datasets/sfdmu/q3/en-US/q3-rating"                                    # Q3 rating data
     q3_rates_dataset: &q3_rates_dataset "datasets/sfdmu/q3/en-US/q3-rates"                                           # Q3 rates data
+
+    gfs_pcm_dataset: &gfs_pcm_dataset "datasets/sfdmu/gfs/en-US/gfs-pcm"                                             # Guardian Fire Services product catalog data
+    gfs_pricing_dataset: &gfs_pricing_dataset "datasets/sfdmu/gfs/en-US/gfs-pricing"                                 # Guardian Fire Services pricing data
 
     sleep_default: &sleep_default 30   # Default sleep duration (in seconds) for wait tasks
 #-------#
@@ -1941,6 +1945,23 @@ tasks:
     options:
       pathtoexportjson: *q3_pricing_dataset
 
+  insert_gfs_pcm_data:
+    group: Revenue Lifecycle Management
+    description: Insert Guardian Fire Services PCM (product catalog) Data
+    class_path: tasks.rlm_sfdmu.LoadSFDMUData
+    options:
+      pathtoexportjson: *gfs_pcm_dataset
+
+  insert_gfs_pricing_data:
+    group: Revenue Lifecycle Management
+    description: >
+      Insert Guardian Fire Services Pricing Data. Every object uses Upsert, so
+      unlike the qb and q3 pricing plans there is no paired delete task to run
+      first; reruns update in place.
+    class_path: tasks.rlm_sfdmu.LoadSFDMUData
+    options:
+      pathtoexportjson: *gfs_pricing_dataset
+
   insert_quantumbit_prm_data:
     group: Revenue Lifecycle Management
     description: >
@@ -2710,6 +2731,20 @@ tasks:
     options:
       pathtoexportjson: *q3_pricing_dataset
 
+  extract_gfs_pcm_data:
+    group: Data Management - Extract
+    description: "Extract gfs-pcm (product catalog) from org to CSV. Output in datasets/sfdmu/extractions/gfs-pcm/<timestamp>/processed/. Use run_post_process false to skip."
+    class_path: tasks.rlm_sfdmu.ExtractSFDMUData
+    options:
+      pathtoexportjson: *gfs_pcm_dataset
+
+  extract_gfs_pricing_data:
+    group: Data Management - Extract
+    description: "Extract gfs-pricing from org to CSV. Output in datasets/sfdmu/extractions/gfs-pricing/<timestamp>/processed/. Use run_post_process false to skip."
+    class_path: tasks.rlm_sfdmu.ExtractSFDMUData
+    options:
+      pathtoexportjson: *gfs_pricing_dataset
+
   extract_q3_rates_data:
     group: Data Management - Extract
     description: "Extract q3-rates from org to CSV, aligned to the qb-rates schema. Output in datasets/sfdmu/extractions/q3-rates/<timestamp>/processed/. Use run_post_process false to skip."
@@ -2876,6 +2911,22 @@ tasks:
     class_path: tasks.rlm_sfdmu.TestSFDMUIdempotency
     options:
       pathtoexportjson: *q3_pricing_dataset
+      use_extraction_roundtrip: false
+
+  test_gfs_pcm_idempotency:
+    group: Data Management - Idempotency
+    description: Idempotency test for gfs-pcm (product catalog). Loads twice from source, asserts no new records.
+    class_path: tasks.rlm_sfdmu.TestSFDMUIdempotency
+    options:
+      pathtoexportjson: *gfs_pcm_dataset
+      use_extraction_roundtrip: false
+
+  test_gfs_pricing_idempotency:
+    group: Data Management - Idempotency
+    description: Idempotency test for gfs-pricing (load twice from source, assert no new records).
+    class_path: tasks.rlm_sfdmu.TestSFDMUIdempotency
+    options:
+      pathtoexportjson: *gfs_pricing_dataset
       use_extraction_roundtrip: false
 
   test_q3_rating_idempotency:
@@ -4133,6 +4184,9 @@ flows:
       3:
         task: insert_quantumbit_product_image_data
         when: project_config.project__custom__qb
+      4:
+        task: insert_gfs_pcm_data
+        when: project_config.project__custom__gfs and not project_config.project__custom__qb and not project_config.project__custom__q3
 
   prepare_pricing_data:
     group: Revenue Lifecycle Management
@@ -4149,6 +4203,9 @@ flows:
       4:
         task: insert_q3_pricing_data
         when: project_config.project__custom__q3 and not project_config.project__custom__qb
+      5:
+        task: insert_gfs_pricing_data
+        when: project_config.project__custom__gfs and not project_config.project__custom__qb and not project_config.project__custom__q3
 
   prepare_scratch:
     group: Revenue Lifecycle Management
