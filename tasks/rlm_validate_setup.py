@@ -3,10 +3,14 @@ CumulusCI task to validate the local developer setup for rlm-base-dev.
 
 Checks Python, CumulusCI, Salesforce CLI, SFDMU plugin version, Node.js,
 and Robot Framework dependencies (Robot, selenium, SeleniumLibrary,
-webdriver-manager, Chrome/Chromium, ChromeDriver, urllib3). Optionally
+webdriver-manager, Chrome/Chromium, ChromeDriver, urllib3). Honours the
+Robot helpers' browser overrides (CHROME_BINARY / CHROME_BIN and
+CHROMEDRIVER_PATH) and flags a Chrome/ChromeDriver major-version mismatch. Optionally
 auto-fixes an outdated or missing SFDMU plugin (auto_fix), robot
 dependencies via pipx inject (auto_fix_robot, on by default), and urllib3
-via pipx inject (auto_fix_urllib3, off by default).
+via pipx inject (auto_fix_urllib3, off by default). Warns when the gate
+interpreter (scripts/ai/gate_python.py) is missing or can't run every
+pr_gate.py check.
 
 Run without an org:
     cci task run validate_setup
@@ -26,6 +30,10 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+# Import repo `tasks.*` before cumulusci: its project_config empties tasks.__path__, so a later `tasks.soql_utils` import fails.
+from tasks.soql_utils import option_flag
+from scripts.sf_errors import sf_error_detail
+
 try:
     from cumulusci.core.exceptions import TaskOptionsError
     from cumulusci.core.tasks import BaseTask
@@ -34,12 +42,15 @@ except ImportError:
     TaskOptionsError = Exception  # type: ignore[assignment,misc]
 
 # ── minimum required versions ────────────────────────────────────────────────
-# Bumped 3.8 -> 3.10 to match the schema-diff / skill-manifest scripts which
-# use PEP 604 union syntax (`X | None`, `list[Path]`). The CI workflow pins
-# 3.13 and `docs/guides/dev-environment-setup.md` defaults to 3.13 already,
-# so 3.10 is a generous floor.
-MIN_PYTHON: Tuple[int, ...] = (3, 10)
-MIN_CCI: Tuple[int, ...] = (4, 0, 0)
+# 3.11: CumulusCI 4.10.1 (MIN_CCI) requires Python >=3.11,<3.14, so a 3.10
+# interpreter cannot install the CumulusCI this project needs. (3.10 was the
+# floor for the schema-diff / skill-manifest scripts' PEP 604 syntax.) The CI
+# workflow pins 3.13, the dev-environment-setup default.
+MIN_PYTHON: Tuple[int, ...] = (3, 11)
+# 4.10.1 is the first CumulusCI that reads the org token when `sf` redacts it
+# (sf 2.136.8+); older versions fail org commands with INVALID_AUTH_HEADER.
+# Matches minimum_cumulusci_version in cumulusci.yml.
+MIN_CCI: Tuple[int, ...] = (4, 10, 1)
 MIN_SF_MAJOR: int = 2
 # 5.6.4 is the floor (not just 5.x): 5.6.4 fixed upsert matching for
 # relationship externalIds (5.6.4 release, commit 50be987) — qb-prm/qb-prm-pricing upserts
@@ -157,8 +168,12 @@ class ValidateSetup(BaseTask):
             self._check_webdriver_manager(auto_fix_robot),
             self._check_chrome_chromium(),
             self._check_chromedriver(auto_fix_robot),
-            self._check_urllib3(auto_fix_urllib3),
         ]
+        version_match = self._check_chrome_driver_versions()
+        if version_match:
+            results.append(version_match)
+        results.append(self._check_urllib3(auto_fix_urllib3))
+        results.append(self._check_gate_python())
 
         self._log_summary(results)
 
@@ -179,6 +194,32 @@ class ValidateSetup(BaseTask):
             return self._ok(label, ver_str)
         return self._fail(label, f"{ver_str} — requires {min_str}+")
 
+    def _check_gate_python(self) -> Dict[str, str]:
+        """The interpreter that runs scripts/ai/pr_gate.py locally and in the agent Stop hook.
+
+        WARN, not FAIL: org builds don't need it. Without it, though, the local gate reports
+        MISSING-DEP and a loop builder can't finish, so say so here rather than mid-run.
+        """
+        label = "Gate interpreter"
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        scripts_ai = os.path.join(repo_root, "scripts", "ai")
+        sys.path.insert(0, scripts_ai)
+        try:
+            import gate_python  # noqa: PLC0415
+            from pathlib import Path  # noqa: PLC0415
+
+            python, problems = gate_python.problems(Path(repo_root))
+        except Exception as exc:
+            return self._warn(label, f"check failed: {exc}")
+        finally:
+            if scripts_ai in sys.path:
+                sys.path.remove(scripts_ai)
+        if problems:
+            return self._warn(
+                label, "; ".join(problems) + " — create it as described in scripts/ai/gate_python.py"
+            )
+        return self._ok(label, str(python))
+
     def _check_cumulusci(self) -> Dict[str, str]:
         label = "CumulusCI"
         try:
@@ -192,24 +233,174 @@ class ValidateSetup(BaseTask):
         except ImportError:
             return self._fail(label, "not importable in current environment")
 
+    def _pinned_node_major(self) -> Optional[int]:
+        """The Node major line in the repo's .nvmrc, or None without a readable bare major."""
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        try:
+            with open(os.path.join(repo_root, ".nvmrc"), encoding="utf-8") as fh:
+                value = fh.read().strip()
+        except OSError:
+            return None
+        return int(value) if re.fullmatch(r"\d+", value) else None
+
+    def _nvm_default_version(self) -> Optional[str]:
+        """What nvm's `default` alias resolves to (`v24.22.0`, or `N/A`), or None without nvm.
+
+        nvm.sh is found where .envrc and update-toolchain.sh look: Homebrew's, then nvm's own
+        installer's in $NVM_DIR (default ~/.nvm), then $XDG_CONFIG_HOME/nvm.
+        """
+        nvm_dir = os.environ.get("NVM_DIR") or os.path.expanduser("~/.nvm")
+        candidates = []
+        # `brew shellenv` exports HOMEBREW_PREFIX; reading it saves starting Homebrew.
+        homebrew = os.environ.get("HOMEBREW_PREFIX")
+        prefix = os.path.join(homebrew, "opt", "nvm") if homebrew else ""
+        if not prefix and shutil.which("brew"):
+            try:
+                prefix = subprocess.run(
+                    ["brew", "--prefix", "nvm"], capture_output=True, text=True, timeout=20
+                ).stdout.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                prefix = ""
+        if prefix:
+            candidates.append((os.path.join(prefix, "nvm.sh"), nvm_dir))
+        candidates.append((os.path.join(nvm_dir, "nvm.sh"), nvm_dir))
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        if xdg:
+            candidates.append((os.path.join(xdg, "nvm", "nvm.sh"), os.path.join(xdg, "nvm")))
+        found = next(((sh, d) for sh, d in candidates if os.path.isfile(sh) and os.path.getsize(sh)), None)
+        if not found or not shutil.which("bash"):
+            return None
+        nvm_sh, nvm_dir = found
+        result = subprocess.run(
+            # `;`, not `&&`: Homebrew's nvm.sh returns 1 when it can't create $NVM_DIR or its
+            # symlinks there, after nvm's functions are already loaded.
+            ["bash", "-c", '. "$1" --no-use; nvm version default', "bash", nvm_sh],
+            capture_output=True, text=True, timeout=30, env={**os.environ, "NVM_DIR": nvm_dir},
+        )
+        version = result.stdout.strip().splitlines()
+        return version[-1].strip() if version else None
+
+    def _nvm_default_note(self, pinned: int) -> Optional[str]:
+        """Why nvm's `default` alias needs fixing, or None when it resolves to the pinned major
+        (or nvm isn't installed: the Node check itself covers that)."""
+        try:
+            default = self._nvm_default_version()
+        except Exception:
+            return None
+        if default is None:
+            return None
+        m = re.match(r"v?(\d+)\.", default)
+        if m and int(m.group(1)) == pinned:
+            return None
+        return (
+            f"nvm's default alias resolves to {default or 'nothing'}, not the line pinned in .nvmrc "
+            f"({pinned}): shells outside the repo run that Node, and so does a shell started from a repo "
+            f"shell when ~/.zshenv prepends it without the template's inherited-Node check "
+            f"(docs/guides/dev-environment-setup.md). Run scripts/bash/update-toolchain.sh, which points "
+            f"the alias at .nvmrc's line."
+        )
+
     def _check_node(self) -> Dict[str, str]:
+        """Node runs, and its major is the line pinned in .nvmrc.
+
+        A lower major FAILs: it's below package.json's engines floor, and it's what a shell gets
+        when .envrc couldn't select the pinned line and the shell's own default is an old Node.
+        A higher major WARNs: it may work (a deliberate test of the next line), but the
+        toolchain is verified on the pinned one. nvm's `default` alias resolving to another
+        major WARNs too (skipped when nvm isn't installed): the repo shell is right, but a
+        shell outside it, or one whose startup file prepends `default`, isn't.
+        """
         label = "Node.js"
         try:
             result = subprocess.run(
                 ["node", "--version"], capture_output=True, text=True, timeout=10
             )
-            if result.returncode == 0:
-                return self._ok(label, result.stdout.strip())
-            return self._warn(label, "installed but returned a non-zero exit code")
+            if result.returncode != 0:
+                return self._warn(label, "installed but returned a non-zero exit code")
+            version = result.stdout.strip()
+            pinned = self._pinned_node_major()
+            m = re.match(r"v?(\d+)\.", version)
+            if pinned is None or not m:
+                return self._ok(label, version)
+            major = int(m.group(1))
+            if major < pinned:
+                return self._fail(
+                    label,
+                    f"{version} is below the Node line pinned in .nvmrc ({pinned}). Run `nvm install {pinned}` "
+                    "(or scripts/bash/update-toolchain.sh), then `direnv allow` in the repo if .envrc is blocked.",
+                )
+            note = self._nvm_default_note(pinned)
+            if major > pinned:
+                return self._warn(
+                    label,
+                    f"{version}, not the line pinned in .nvmrc ({pinned}). It may work, but the toolchain is "
+                    f"verified on {pinned}: the repo's .envrc selects it." + (f" Also, {note}" if note else ""),
+                )
+            if note:
+                return self._warn(label, f"{version}; but {note}")
+            return self._ok(label, version)
         except FileNotFoundError:
             return self._warn(
                 label,
-                "not found — Node.js is required to run the npm-installed sf CLI and its plugins (including SFDMU). "
+                "not found — Node.js runs an npm-installed sf CLI and the LWC tooling (npm ci, Jest, ESLint); "
+                "a standalone sf installer bundles its own Node, but the LWC tooling still needs one. "
                 "Download from https://nodejs.org or use a version manager such as nvm "
-                "(on macOS: brew install nvm && nvm install --lts).",
+                "(on macOS: brew install nvm && nvm install 24, the line pinned in .nvmrc).",
             )
         except Exception as exc:
             return self._warn(label, f"check failed: {exc}")
+
+    @staticmethod
+    def _sf_installs() -> List[str]:
+        """Every distinct `sf` on PATH, first (the one that runs) first, by resolved path."""
+        seen, found = set(), []
+        for directory in os.environ.get("PATH", "").split(os.pathsep):
+            candidate = os.path.join(directory or ".", "sf")
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                real = os.path.realpath(candidate)
+                if real not in seen:
+                    seen.add(real)
+                    found.append(candidate)
+        return found
+
+    @staticmethod
+    def _sf_install_method(path: str) -> str:
+        """How an `sf` was installed, from where it resolves; "" when it can't be told."""
+        real = os.path.realpath(path).replace(os.sep, "/")
+        if "/node_modules/@salesforce/cli/" in real:
+            return "npm"
+        if "/Cellar/" in real or "/homebrew/" in real.lower():
+            return "Homebrew"
+        if real.endswith("/sf/bin/sf") or "/share/sf/client/" in real:
+            return "standalone installer"
+        return ""
+
+    def _sf_version_of(self, path: str) -> str:
+        try:
+            out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=20).stdout
+        except Exception:
+            return "unknown version"
+        m = re.search(r"@salesforce/cli/(\d+\.\d+\.\d+)", out or "")
+        return m.group(1) if m else "unknown version"
+
+    def _sf_location_note(self) -> Tuple[str, str]:
+        """(where the running sf is, a shadowing warning or "")."""
+        installs = self._sf_installs()
+        if not installs:
+            return "", ""
+        method = self._sf_install_method(installs[0])
+        where = f" at {installs[0]}" + (f" ({method})" if method else "")
+        if len(installs) < 2:
+            return where, ""
+        others = "; ".join(
+            f"{p} ({self._sf_version_of(p)}" + (f", {self._sf_install_method(p)}" if self._sf_install_method(p) else "") + ")"
+            for p in installs[1:]
+        )
+        return where, (
+            f"another sf is later on PATH: {others}. `sf` runs the first; an update (`npm install -g`, "
+            "`brew upgrade` or `sf update`) reaches only the one it targets, while plugins are shared. Keep one "
+            "install (see dev-environment-setup.md, Troubleshooting → More than one `sf` install)."
+        )
 
     def _check_sf_cli(self) -> Dict[str, str]:
         label = "Salesforce CLI (sf)"
@@ -228,9 +419,12 @@ class ValidateSetup(BaseTask):
             if match:
                 major = int(match.group(1))
                 ver_str = f"{match.group(1)}.{match.group(2)}.{match.group(3)}"
-                if major >= MIN_SF_MAJOR:
-                    return self._ok(label, ver_str)
-                return self._fail(label, f"{ver_str} — requires v{MIN_SF_MAJOR}+")
+                where, shadowed = self._sf_location_note()
+                if major < MIN_SF_MAJOR:
+                    return self._fail(label, f"{ver_str}{where} — requires v{MIN_SF_MAJOR}+")
+                if shadowed:
+                    return self._warn(label, f"{ver_str}{where}; {shadowed}")
+                return self._ok(label, f"{ver_str}{where}")
             return self._ok(label, first_line)
         except FileNotFoundError:
             return self._fail(
@@ -384,14 +578,33 @@ class ValidateSetup(BaseTask):
                 "  Fix: pipx inject cumulusci webdriver-manager",
             )
 
-    def _check_chrome_chromium(self) -> Dict[str, str]:
-        """Check for Chrome or Chromium browser (required for headless robot tasks)."""
-        label = "Chrome/Chromium"
-        # Check CHROME_BIN env (used in CI/Docker)
-        env_bin = os.environ.get("CHROME_BIN")
-        if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
-            return self._ok(label, env_bin)
-        # Common paths
+    # WebDriverManager.py's first default-lookup location; an attribute so tests
+    # can isolate themselves from a host that has one (e.g. the Docker image).
+    _system_chromedriver = "/usr/bin/chromedriver"
+    _version_timeout = 30  # seconds allowed for ``<binary> --version``
+
+    @staticmethod
+    def _is_executable(path: Optional[str]) -> bool:
+        return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+    @staticmethod
+    def _chrome_override() -> Tuple[Optional[str], Optional[str]]:
+        """Return (env var name, path) of the browser override the Robot helpers use.
+
+        Mirrors ChromeOptionsHelper/ChromeDebugHelper: CHROME_BINARY wins,
+        CHROME_BIN (CI/Docker) is the fallback.
+        """
+        for var in ("CHROME_BINARY", "CHROME_BIN"):
+            value = os.environ.get(var)
+            if value:
+                return var, value
+        return None, None
+
+    def _resolve_chrome_binary(self) -> Optional[str]:
+        """Return the Chrome/Chromium executable Robot will launch, or None."""
+        _, override = self._chrome_override()
+        if override:
+            return override if self._is_executable(override) else None
         candidates = [
             "/usr/bin/google-chrome",
             "/usr/bin/chromium",
@@ -400,13 +613,42 @@ class ValidateSetup(BaseTask):
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         ]
         for path in candidates:
-            if os.path.isfile(path) and os.access(path, os.X_OK):
-                return self._ok(label, path)
-        # Try PATH
+            if self._is_executable(path):
+                return path
         for name in ("google-chrome", "chromium", "chromium-browser", "chrome"):
             found = shutil.which(name)
             if found:
-                return self._ok(label, found)
+                return found
+        return None
+
+    def _resolve_chromedriver(self) -> Optional[str]:
+        """Return the ChromeDriver path WebDriverManager.py would pick, or None
+        when it would fall through to webdriver-manager."""
+        override = os.environ.get("CHROMEDRIVER_PATH")
+        if self._is_executable(override):
+            return override
+        if self._is_executable(self._system_chromedriver):
+            return self._system_chromedriver
+        return shutil.which("chromedriver")
+
+    def _check_chrome_chromium(self) -> Dict[str, str]:
+        """Check for Chrome or Chromium browser (required for headless robot tasks)."""
+        label = "Chrome/Chromium"
+        # An explicit override is what the Robot helpers launch — no fallback.
+        var, override = self._chrome_override()
+        if override:
+            if self._is_executable(override):
+                return self._ok(label, f"{override} (from {var})")
+            return self._fail(
+                label,
+                f"{var} is set to {override!r}, which is not an executable file — "
+                "Robot tasks will fail to launch the browser.\n"
+                f"  Fix: point {var} at the browser executable, or unset it",
+            )
+        # Common paths
+        found = self._resolve_chrome_binary()
+        if found:
+            return self._ok(label, found)
         return self._fail(
             label,
             "not found — Chrome or Chromium is required for all robot tasks (headless mode via --headless=new).\n"
@@ -417,19 +659,55 @@ class ValidateSetup(BaseTask):
     def _check_chromedriver(self, auto_fix: bool = False) -> Dict[str, str]:
         """Check for ChromeDriver (required for headless robot tasks)."""
         label = "ChromeDriver"
+        # Explicit override (WebDriverManager.py ignores it when invalid, so an
+        # invalid one is only a warning when the default lookup still finds a driver)
+        override = os.environ.get("CHROMEDRIVER_PATH")
+        if override:
+            if self._is_executable(override):
+                return self._ok(label, f"{override} (from CHROMEDRIVER_PATH)")
+            fallback = self._check_chromedriver_default(label, auto_fix)
+            if fallback["status"] == FAIL:
+                return self._fail(
+                    label,
+                    f"CHROMEDRIVER_PATH is set to {override!r}, which is not an executable file, "
+                    "and no other ChromeDriver was found — Robot tasks will fail to start the browser.\n"
+                    "  Fix: point CHROMEDRIVER_PATH at the chromedriver executable",
+                )
+            return self._warn(
+                label,
+                f"CHROMEDRIVER_PATH is set to {override!r}, which is not an executable file — "
+                f"it is ignored; using {fallback['detail']}.\n"
+                "  Fix: point CHROMEDRIVER_PATH at the chromedriver executable, or unset it",
+            )
+        result = self._check_chromedriver_default(label, auto_fix)
+        # FIXED is logged where it is built; a plain PASS or FAIL is not.
+        if result["status"] == PASS:
+            return self._ok(label, result["detail"])
+        if result["status"] == FAIL:
+            return self._fail(label, result["detail"])
+        return result
+
+    @staticmethod
+    def _webdriver_manager_available() -> bool:
+        try:
+            import webdriver_manager  # noqa: F401, PLC0415
+            return True
+        except ImportError:
+            return False
+
+    def _check_chromedriver_default(self, label: str, auto_fix: bool) -> Dict[str, str]:
+        """Default driver lookup, in WebDriverManager.py's order. A PASS or FAIL
+        is returned unlogged so the caller can fold it into an override result."""
         # System chromedriver
-        if os.path.isfile("/usr/bin/chromedriver") and os.access("/usr/bin/chromedriver", os.X_OK):
-            return self._ok(label, "/usr/bin/chromedriver")
+        if self._is_executable(self._system_chromedriver):
+            return {"label": label, "status": PASS, "detail": self._system_chromedriver}
         # PATH
         path_chromedriver = shutil.which("chromedriver")
         if path_chromedriver:
-            return self._ok(label, path_chromedriver)
+            return {"label": label, "status": PASS, "detail": path_chromedriver}
         # webdriver-manager can download at runtime
-        try:
-            import webdriver_manager  # noqa: PLC0415
-            return self._ok(label, "via webdriver-manager (downloads at runtime)")
-        except ImportError:
-            pass
+        if self._webdriver_manager_available():
+            return {"label": label, "status": PASS, "detail": "via webdriver-manager (downloads at runtime)"}
         # Try auto-fix (installs webdriver-manager via robot/requirements.txt)
         if auto_fix and self._install_robot_deps():
             try:
@@ -438,12 +716,98 @@ class ValidateSetup(BaseTask):
                 return self._fixed(label, "via webdriver-manager (downloads ChromeDriver at runtime)")
             except ImportError:
                 pass
-        return self._fail(
-            label,
-            "not found — ChromeDriver is required for all robot tasks.\n"
+        return {
+            "label": label,
+            "status": FAIL,
+            "detail": "not found — ChromeDriver is required for all robot tasks.\n"
             "  Fix: pipx inject cumulusci webdriver-manager (downloads ChromeDriver at runtime)\n"
             "  Or: brew install chromedriver",
+        }
+
+    def _binary_major_version(self, path: str) -> Tuple[Optional[int], Optional[str]]:
+        """Run ``<path> --version``; return (major, None), or (None, reason).
+
+        The reason starts with "cannot run" when the binary does not run
+        cleanly: it cannot be spawned (wrong architecture, missing
+        interpreter), exits nonzero (e.g. a missing shared library), or times
+        out. That is distinct from a clean exit whose output merely has no
+        recognisable version.
+        """
+        try:
+            result = subprocess.run(
+                [path, "--version"], capture_output=True, text=True, timeout=self._version_timeout
+            )
+        except OSError as exc:
+            return None, f"cannot run {path}: {exc.strerror or exc}"
+        except subprocess.TimeoutExpired:
+            return None, f"cannot run {path}: --version timed out after {self._version_timeout}s"
+        except subprocess.SubprocessError as exc:
+            return None, f"could not read the version of {path}: {exc}"
+        if result.returncode != 0:
+            stderr = (result.stderr or "").strip().splitlines()
+            reason = f": {stderr[0]}" if stderr else ""
+            return None, f"cannot run {path}: --version exited {result.returncode}{reason}"
+        match = re.search(r"(\d+)\.\d+\.\d+", f"{result.stdout or ''}\n{result.stderr or ''}")
+        if match:
+            return int(match.group(1)), None
+        return None, f"could not read the version of {path}"
+
+    def _check_chrome_driver_versions(self) -> Optional[Dict[str, str]]:
+        """Flag a Chrome/ChromeDriver major-version mismatch.
+
+        FAIL when the browser comes from CHROME_BINARY/CHROME_BIN: the helpers
+        launch exactly that binary, so the mismatch is a certain startup
+        failure. WARN otherwise, because the browser path is this check's
+        guess at what ChromeDriver will find. When the driver would come from
+        webdriver-manager, there is nothing to compare: that is fine for stock
+        Chrome (webdriver-manager matches it), but WARN under a browser
+        override, since webdriver-manager is never told about the alternate
+        binary and sizes the driver for stock Chrome. Skipped (returns None)
+        when either side is otherwise unresolved.
+        """
+        label = "Chrome/ChromeDriver versions"
+        var, override = self._chrome_override()
+        chrome = self._resolve_chrome_binary()
+        driver = self._resolve_chromedriver()
+        if not chrome:
+            return None
+        chrome_major, chrome_error = self._binary_major_version(chrome)
+        # An explicitly selected binary that cannot be spawned is exactly what
+        # Selenium will try to start, so that is a certain failure.
+        unrunnable = (
+            "{} — Robot tasks will fail to start the browser.\n"
+            "  Fix: make sure `<binary> --version` runs (e.g. a build for this machine's "
+            "architecture, with its libraries installed), or unset the override"
         )
+        if override and chrome_error and chrome_error.startswith("cannot run"):
+            return self._fail(label, unrunnable.format(chrome_error))
+        if override and not driver:
+            return self._warn(
+                label,
+                f"{var} selects {override}, but no ChromeDriver is set — webdriver-manager "
+                "picks a driver for the stock Chrome install, not for this binary.\n"
+                "  Fix: set CHROMEDRIVER_PATH to the driver that matches it",
+            )
+        if not driver:
+            return None
+        driver_major, driver_error = self._binary_major_version(driver)
+        explicit_driver = driver == os.environ.get("CHROMEDRIVER_PATH")
+        if explicit_driver and driver_error and driver_error.startswith("cannot run"):
+            return self._fail(label, unrunnable.format(driver_error))
+        if chrome_error or driver_error:
+            return self._warn(label, chrome_error or driver_error)
+        if chrome_major != driver_major:
+            certain = bool(self._chrome_override()[1])
+            report = self._fail if certain else self._warn
+            outcome = "the browser will fail to start" if certain else "the browser will likely fail to start"
+            return report(
+                label,
+                f"Chrome {chrome_major} ({chrome}) does not match ChromeDriver "
+                f"{driver_major} ({driver}) — {outcome}.\n"
+                "  Fix: install the matching driver, or set CHROME_BINARY and "
+                "CHROMEDRIVER_PATH to a matching pair (e.g. Chrome for Testing)",
+            )
+        return self._ok(label, f"both major version {chrome_major}")
 
     def _check_urllib3(self, auto_fix: bool = False) -> Dict[str, str]:
         label = "urllib3"
@@ -620,7 +984,7 @@ class ValidateSetup(BaseTask):
             if result.returncode != 0:
                 return self._fail(
                     label,
-                    f"auto-install/update failed: {result.stderr.strip() or result.stdout.strip()}",
+                    f"auto-install/update failed: {sf_error_detail(result)}",
                 )
             new_ver = self._get_sfdmu_version() or "unknown"
             detail = f"updated {old_ver} → {new_ver}" if old_ver else f"installed {new_ver}"
@@ -687,9 +1051,7 @@ class ValidateSetup(BaseTask):
     # ── utility ───────────────────────────────────────────────────────────────
 
     def _bool_option(self, key: str, default: bool) -> bool:
-        val = self.options.get(key)
-        if val is None:
-            return default
-        if isinstance(val, bool):
-            return val
-        return str(val).lower() not in ("false", "0", "no")
+        """soql_utils.option_flag: None, blank or whitespace is `default`, padded text is read, and a
+        list or a value outside CumulusCI's vocabulary is refused by name. (It was "anything but
+        false/0/no is true", so " false ", "off" and "maybe" all read true.)"""
+        return option_flag(self.options.get(key), key, TaskOptionsError, default)

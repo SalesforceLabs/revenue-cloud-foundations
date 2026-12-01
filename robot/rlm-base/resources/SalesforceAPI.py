@@ -4,18 +4,32 @@ Provides keywords for creating, querying, and deleting Salesforce records
 via the REST API. Used by E2E tests to set up test data, poll async
 operations, and verify record state without relying on the UI.
 
-Authentication is obtained via ``sf org display --json`` using the
-ORG_ALIAS variable, which provides an access token and instance URL.
+Authentication uses the ORG_ALIAS variable and the repo's shared helper,
+``scripts/sf_token.py`` (``org_auth``): the instance URL comes from
+``sf org display --json``, and when the token there is redacted (sf 2.136.8+
+without ``SF_TEMP_SHOW_SECRETS``) the helper fetches it with
+``sf org auth show-access-token --json``. The helper owns the token rule and
+its no-leak rules; this library only turns its ``SfTokenError`` into the
+``AssertionError`` Robot reports. The token is never logged or included in an
+error message.
 """
 
-import json
 import logging
-import subprocess
+import sys
 import time
+from pathlib import Path
 
 import requests
 from robot.api.deco import keyword
 from robot.libraries.BuiltIn import BuiltIn
+
+# scripts/ is found from this file, so the import works however Robot is run
+# (cci robot_e2e or a bare robot call from a clone). Appended, not inserted, so
+# no module in scripts/ can shadow an installed package.
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[3] / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.append(_SCRIPTS_DIR)
+from sf_token import SfTokenError, org_auth  # noqa: E402
 
 _logger = logging.getLogger(__name__)
 
@@ -43,7 +57,7 @@ class SalesforceAPI:
     # ── Authentication ───────────────────────────────────────────────
 
     def _ensure_authenticated(self):
-        """Authenticate via sf org display if not already authenticated."""
+        """Authenticate via the shared sf token helper if not already authenticated."""
         if self._access_token and self._instance_url:
             return
         org_alias = BuiltIn().get_variable_value("${ORG_ALIAS}", "")
@@ -53,31 +67,13 @@ class SalesforceAPI:
                 "(e.g. -v ORG_ALIAS:my-scratch)"
             )
         try:
-            result = subprocess.run(
-                ["sf", "org", "display", "-o", org_alias, "--json"],
-                capture_output=True,
-                text=True,
-                timeout=self.REQUEST_TIMEOUT,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise AssertionError(
-                f"sf org display timed out after {self.REQUEST_TIMEOUT} seconds "
-                f"for org alias '{org_alias}'. This likely indicates a hung sf CLI "
-                "auth refresh or a stalled network connection."
-            ) from exc
-        if result.returncode != 0:
-            raise AssertionError(
-                f"sf org display failed (rc={result.returncode}): {result.stderr}"
-            )
-        data = json.loads(result.stdout)
-        org_result = data.get("result", {})
-        self._access_token = org_result.get("accessToken")
-        self._instance_url = (org_result.get("instanceUrl") or "").rstrip("/")
-        if not self._access_token or not self._instance_url:
-            raise AssertionError(
-                "sf org display did not return accessToken or instanceUrl. "
-                f"Keys present: {list(org_result.keys())}"
-            )
+            instance_url, access_token = org_auth(org_alias, timeout=self.REQUEST_TIMEOUT)
+        except SfTokenError as exc:
+            # The helper's message never holds the token; `from None` keeps the
+            # Robot failure to that one message.
+            raise AssertionError(str(exc)) from None
+        self._access_token = access_token
+        self._instance_url = instance_url
         _logger.info("Authenticated to %s", self._instance_url)
 
     def _headers(self):
@@ -142,20 +138,23 @@ class SalesforceAPI:
         )
 
     @keyword
-    def create_quote_via_api(self, name, opportunity_id):
+    def create_quote_via_api(self, name, opportunity_id, pricebook2_id=None):
         """Create a Quote record and return its Id.
 
         Args:
             name: Quote name.
             opportunity_id: Parent Opportunity Id.
+            pricebook2_id: Optional price book. The line editor's quick add searches
+                the quote's price book, so a quote made for it needs one.
 
         Returns:
             The new Quote record Id.
         """
-        return self._create_record(
-            "Quote",
-            {"Name": name, "OpportunityId": opportunity_id},
-        )
+        fields = {"Name": name, "OpportunityId": opportunity_id}
+        if pricebook2_id:
+            self._validate_salesforce_id(pricebook2_id)
+            fields["Pricebook2Id"] = pricebook2_id
+        return self._create_record("Quote", fields)
 
     @keyword
     def add_quote_line_item_via_api(self, quote_id, product2_id, quantity=1,
@@ -487,3 +486,99 @@ class SalesforceAPI:
         if not records:
             raise AssertionError(f"No records found for: {soql}")
         return records[0].get("Id", records[0].get("id", ""))
+
+    # ── Revenue Cloud actions ────────────────────────────────────────
+
+    @staticmethod
+    def _json_or_none(resp, empty):
+        """Parse a response body, returning ``empty`` for a blank or non-JSON one
+        (e.g. an HTML 502 page), so the caller reports the status and text instead
+        of a JSONDecodeError."""
+        if not resp.content:
+            return empty
+        try:
+            return resp.json()
+        except ValueError:
+            return empty
+
+    @keyword
+    def reprice_quote_via_api(self, quote_id):
+        """Force a full reprice of a Quote through Place Sales Transaction.
+
+        Sends a header-only PATCH graph with ``pricingPref: Force`` (the 264 dev
+        guide's "update a quote" shape). Tax runs as it does from the UI, so a
+        successful reprice ends at CompletedWithTax where estimated tax is on, and
+        at CompletedWithPricing on a default build, which has it off. Used once, to recover a quote
+        the platform left in a failed CalculationStatus; the caller then waits for
+        the status to settle again.
+
+        Args:
+            quote_id: Quote Id.
+
+        Returns:
+            The Place Sales Transaction response body.
+        """
+        self._validate_salesforce_id(quote_id)
+        self._ensure_authenticated()
+        payload = {
+            "pricingPref": "Force",
+            "configurationPref": {"configurationMethod": "Skip"},
+            "graph": {
+                "graphId": "e2eReprice",
+                "records": [{
+                    "referenceId": "refQuote",
+                    "record": {"attributes": {"type": "Quote", "method": "PATCH",
+                                              "id": quote_id}},
+                }],
+            },
+        }
+        resp = requests.post(
+            f"{self._instance_url}/services/data/{self.API_VERSION}"
+            "/connect/rev/sales-transaction/actions/place",
+            headers=self._headers(),
+            json=payload,
+            timeout=self.REQUEST_TIMEOUT,
+        )
+        body = self._json_or_none(resp, {})
+        if resp.status_code not in (200, 201, 202) or (
+                isinstance(body, dict) and body.get("isSuccess") is False):
+            raise AssertionError(
+                f"Reprice of Quote {quote_id} failed: {resp.status_code} {resp.text[:500]}"
+            )
+        _logger.info("Repriced Quote %s: %s", quote_id, resp.text[:300])
+        return body
+
+    @keyword
+    def assetize_order_via_api(self, order_id):
+        """Request assetization of an activated Order directly.
+
+        Calls the ``createOrUpdateAssetFromOrder`` standard invocable action (264
+        dev guide, "Create or Update Asset From Order Action"), which needs the
+        Assetize Order permission set (granted through the RLM_PSL permission set
+        group). Used once, when activation produced no
+        Assets; the caller keeps polling for them.
+
+        Args:
+            order_id: Order Id.
+
+        Returns:
+            The action's ``requestId``.
+        """
+        self._validate_salesforce_id(order_id)
+        self._ensure_authenticated()
+        resp = requests.post(
+            f"{self._instance_url}/services/data/{self.API_VERSION}"
+            "/actions/standard/createOrUpdateAssetFromOrder",
+            headers=self._headers(),
+            json={"inputs": [{"orderId": order_id}]},
+            timeout=self.REQUEST_TIMEOUT,
+        )
+        body = self._json_or_none(resp, [])
+        result = body[0] if isinstance(body, list) and body and isinstance(body[0], dict) else {}
+        if resp.status_code != 200 or not result.get("isSuccess"):
+            raise AssertionError(
+                f"Assetization of Order {order_id} failed: {resp.status_code} {resp.text[:500]}"
+            )
+        request_id = (result.get("outputValues") or {}).get("requestId")
+        _logger.info("Requested assetization of Order %s: %s", order_id, request_id)
+        return request_id

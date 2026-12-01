@@ -37,18 +37,27 @@ sys.path.insert(0, str(REPO / "scripts"))
 
 import repo_paths as rp  # noqa: E402
 
+# Run as if outside any git hook. A hook exports GIT_DIR and friends, which would aim every fixture
+# and every script under test at this repository instead of a throwaway one; one fixture once wrote
+# its identity into the developer's .git/config that way (todo 237).
+# GIT_CONFIG* would inject config into every fixture, past GIT_CONFIG_GLOBAL/SYSTEM; the ceiling
+# and discovery variables only narrow where git looks, so they stay.
+for _var in [v for v in os.environ
+             if v in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                      "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+                      "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+             or v.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+    os.environ.pop(_var)
+
 GIT_ENV = {k: v for k, v in os.environ.items()
            if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
 GIT_ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
                GIT_CONFIG_NOSYSTEM="1")
 
-_failures: list[str] = []
+from _harness import Harness  # noqa: E402  (tests/ is on sys.path when run directly)
 
-
-def check(label: str, ok: bool) -> None:
-    if not ok:
-        _failures.append(label)
-    print(f"  [{'PASS' if ok else 'FAIL'}] {label}")
+harness = Harness("repo paths")
+check = harness.check
 
 
 def git(cwd, *args):
@@ -254,12 +263,19 @@ try:
 finally:
     ds.REPO_ROOT = _saved_root
 
+# --- diff_schemas.generate_markdown_report (generated-file banner) -----------
+# The banner tells a reader the report is generated, so hand edits (262-vs-264
+# carries some) are lost on regeneration.
+print("-- diff_schemas.generate_markdown_report puts the generated-file banner under the title")
+_report = ds.generate_markdown_report({
+    "baseline": {}, "target": {},
+    "summary": {k: 0 for k in ("objects_added", "objects_removed", "objects_changed",
+                               "objects_unchanged", "total_fields_added",
+                               "total_fields_removed", "total_type_changes")},
+    "objects_added": [], "objects_removed": [], "object_diffs": {},
+})
+check("the banner directly follows the title",
+      _report.startswith("# Schema Diff Report\n\n" + ds.AUTO_GENERATED_BANNER + "\n"))
 
-print("=" * 100)
-if _failures:
-    for label in _failures:
-        print(f"FAILED: {label}")
-    print(f"\n{'-' * 20}\n{len(_failures)} FAILED")
-    sys.exit(1)
-print("All checks passed")
-sys.exit(0)
+
+sys.exit(harness.finish())

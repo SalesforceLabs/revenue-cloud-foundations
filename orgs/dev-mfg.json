@@ -1,5 +1,5 @@
 {
-  "orgName": "Salesforce Agentforce Revenue Management",
+  "orgName": "Salesforce Revenue Cloud",
   "country": "US",
   "edition": "Enterprise",
   "features": [
@@ -20,6 +20,7 @@
     "DisclosureFramework",
     "CGAnalytics",
     "InsightsPlatform",
+    "MaxBundleDepth:5",
     "RevenueIntelligence",
     "SalesCloudEinstein",
     "B2BCommerce",
@@ -85,7 +86,9 @@
     },
     "revenueManagementSettings": {
       "enableAdvancedDetailLinePricing": true,
-      "enableCoreCPQ": true
+      "enableCoreCPQ": true,
+      "enableLargeTransaction": false,
+      "enableSalesPriceAmendments": true
     },
     "productConfiguratorSettings": {
       "enableProductConfigurator": true

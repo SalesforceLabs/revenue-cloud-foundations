@@ -32,9 +32,19 @@ runs **deactivate → PATCH/POST → reactivate**, in a guarded `finally`:
    (the cascade) — an active plan version locks the ES version.
 2. Deactivate the `ExpressionSetVersion`.
 3. HTML-unescape the payload, then PATCH/POST.
-4. On success, reactivate (idempotent — a PATCH body with `enabled:true` already
-   reactivates the version). On failure, **leave it deactivated and raise** —
-   PATCH is non-atomic, so a half-applied mutation must not be re-enabled.
+4. On success, reactivate. The CCI task sends `enabled:false` in the PATCH and
+   restores labels before activation; the standalone toolkit still uses a
+   second relabel cycle. On failure, **leave it deactivated and raise** —
+   PATCH is non-atomic, so a half-applied mutation must not be re-enabled. Do
+   reactivate the cascaded procedure plans: an inactive plan is silently skipped
+   (pricing falls back to the Revenue Settings default procedure), while an active
+   plan over the inactive version fails loudly. Two exceptions leave the plans
+   off: `activate_after=false`, and a version that can't be confirmed off after
+   the failure (the tool assumes a failed full-graph PATCH might leave it active,
+   and an active plan would route pricing to a half-written version; both are
+   precautions, not traced). In that case,
+   with cascade on, any referencing plan that was still active is turned off
+   too and reported with a restore command.
 
 Pre-flight ordering is **validate (still-escaped) → strip read-only fields →
 normalize entities → Connect call**. The overlay path runs its
@@ -43,8 +53,16 @@ exist) **before** any deactivation, so a typo'd target fails while the version
 is still active.
 
 Both the CCI task (`tasks/rlm_expression_set_connect.py`) and the standalone
-toolkit's `_lifecycle.py` (`LifecycleEngine`) enforce this identically — they are
-independent implementations of the same live-verified rules. A version left
+toolkit's `_lifecycle.py` (`LifecycleEngine`) enforce this with one engine:
+`scripts/expression_sets/_engine.py` (`LifecycleCore`, stdlib-only) owns the state
+machine, and each side is a thin adapter for its transport, logging, error class
+and dry-run style. A fix to the lifecycle lands once. Two differences are known
+and deliberate: the toolkit's Tooling `Metadata` mutations (relabel,
+`set_step_formula.py`) reactivate the version and plans when they fail, while every
+CCI mutation is a Connect PATCH that leaves the version off and fails loudly; and
+the CCI task restores labels in the same inactive window (a failure is logged),
+while the toolkit uses a second cycle (a failure exits 1). Detail:
+`scripts/expression_sets/README.md` → *Independent of CumulusCI*. A version left
 DEACTIVATED by a failed apply is re-enabled with
 `activate_expression_set.py --activate` once inspected/restored.
 
@@ -168,24 +186,31 @@ Tooling-set labels are therefore mutually exclusive on one version.
 - `relabel_expression_set.py` (write, via deactivate→PATCH→reactivate). Label
   source: `--auto` (lossy derive), `--labels-file` (`{name: label}` JSON), `--set
   NAME=LABEL`, or **`--from-metadata <xml>`** — read the authoritative map straight
-  from a source-controlled `force-app/…/expressionSetDefinition/*.expressionSetDefinition-meta.xml`.
+  from a source-controlled `force-app/main/default/expressionSetDefinition/*.expressionSetDefinition-meta.xml`.
 
 **Auto-preservation (default-on).** The two Connect mutators no longer *lose*
 labels: `import_expression_set` (replace) and `apply_expression_set_overlay`
 **capture** the readable labels before the clobbering PATCH and **restore** them
-after, in a second deactivate→Tooling-PATCH→reactivate cycle (`--no-preserve-labels`
+afterward, for **every** version of the set: the full-graph PATCH resets labels on
+all of them, not only the one it edits. Overlay-supplied labels go only to the
+targeted version, and inactive drafts are relabelled in place. CCI restores them in the same inactive window; the standalone toolkit
+uses a second deactivate→Tooling-PATCH→reactivate cycle (`--no-preserve-labels`
 to opt out). Two step populations are covered:
 - **survivors** → restored from the pre-PATCH target-org snapshot (`capture_labels`).
   A step renamed/added on the clone won't match the snapshot by `name` — correct,
   since the snapshot only knows pre-PATCH names.
-- **new steps** → labeled from the overlay's own `labels` block or per-`addSteps`
-  `label` (`overlay_labels`); `export_expression_set_overlay.py --with-labels` writes
+- **new or updated steps** → labeled from the overlay's own `labels` block or
+  per-step `label` in `addSteps` or `updateSteps` (`overlay_labels`);
+  `export_expression_set_overlay.py --with-labels` writes
   that block so a sliced step travels self-describing.
 
 Restore is **non-fatal** (the Connect mutation already succeeded; a restore failure
-is reported with a `relabel_expression_set.py` fix hint, never raised) and runs only
-when the version is reactivated (`activate_after`) — a relabel needs its own
-deactivate window. Shared core: `_tooling.relabel_version`; auto-restore entry:
+is reported with a `relabel_expression_set.py` fix hint, never raised). CCI also
+restores labels when `activate_after:false`; its lifecycle still propagates
+activation failures. The standalone toolkit restores every captured version; under
+`--no-activate` it skips only the version it toggled (relabelling that one needs the
+reactivation you skipped) and still relabels the other versions, inactive ones in place.
+Toolkit shared core: `_tooling.relabel_version`; auto-restore entry:
 `_tooling.restore_labels_after_clobber`. Run a manual `relabel` **last**, after all
 Connect work, if you opted out or a restore failed. For a step that must ship with a
 label in the build, author it in the Metadata XML `<label>` and deploy — that path

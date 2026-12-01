@@ -1,9 +1,9 @@
 # Dynamic UX Assembly
 
-> Implemented in: `tasks/rlm_ux_assembly.py`, `tasks/rlm_writeback_ux.py`,
-> `tasks/rlm_retrieve_ux.py`, `tasks/rlm_diff_ux.py`
-> Shared utilities: `tasks/rlm_ux_utils.py` (feature flags, standalone order, source resolver)
-> Flows: `prepare_ux`, `capture_ux_drift`, `apply_ux_drift`
+> Implemented in: `scripts/ux/` (CCI-free: assembler, retrieve, diff, writeback,
+> deploy; CLI `scripts/ux/ux_tool.py`, see `scripts/ux/README.md`)
+> Shared utilities: `scripts/ux/_flags.py` (feature flags, standalone order, source resolver)
+> CCI: task `assemble_and_deploy_ux` (thin wrapper, `tasks/rlm_ux_assembly.py`), flow `prepare_ux`
 > Template root: `templates/`
 > Output: `unpackaged/post_ux/` (git-tracked)
 
@@ -15,17 +15,16 @@ Dynamic UX Assembly replaces the previous approach of maintaining duplicate, han
 UX metadata files scattered across every `unpackaged/post_*` feature directory. Instead, a
 single late-stage CCI task (`assemble_and_deploy_ux`) builds the correct version of every
 UX artifact from composable templates and feature-flag-driven logic, then deploys them all
-in one `sf project deploy start` call at **step 29** of `prepare_rlm_org` (followed by
-`prepare_inapp` at step 30, `prepare_scratch` at step 31, and `refresh_all_decision_tables`
-at step 32).
+in one `sf project deploy start` call at **step 30** of `prepare_rlm_org` (followed by
+`prepare_scratch` at step 32 and `refresh_all_decision_tables` at step 33).
 
 ### Problems it solves
 
 | Before | After |
 |--------|-------|
 | 19+ copies of `RLM_Quote_Record_Page.flexipage-meta.xml` across `post_*` directories, each needing manual sync | One base template + per-feature YAML patch files; assembly is automatic |
-| Layouts deployed at step 5 via `deploy_full`, causing Admin profile failures on fresh orgs | Layouts, compact layouts, and list views deployed at step 29 after all objects exist |
-| `Admin.profile-meta.xml` deploying stale layout assignments every time `deploy_full` ran | Profile stripped to class-accesses-only at step 5; full profile assembled at step 29 |
+| Layouts deployed at step 5 via `deploy_full`, causing Admin profile failures on fresh orgs | Layouts, compact layouts, and list views deployed at step 30 after all objects exist |
+| `Admin.profile-meta.xml` deploying stale layout assignments every time `deploy_full` ran | Profile stripped to class-accesses-only at step 5; full profile assembled at step 30 |
 | No gate — UX always deployed even during isolated feature testing | `ux: true` feature flag in `cumulusci.yml`; set `ux: false` to bypass entirely |
 | Compact layouts and list views in feature `unpackaged/post_*` dirs, not conditionally assembled | Moved to `templates/objects/`; assembled with feature-conditional copy order |
 
@@ -66,67 +65,71 @@ templates/
 │   │   ├── RLM_Quote_Record_Page.flexipage-meta.xml
 │   │   └── ... (24 others)
 │   ├── standalone/                     # Feature-specific pages (new pages or non-additive overrides)
-│   │   ├── approvals/                  # RLM_Quote_Discount_Approval_Template, RLM_Quote_Payment_Terms_Approval_Template
-│   │   ├── billing/                    # RLM_Invoice_Record_Page (billing-specific override)
-│   │   ├── collections/                # 4 collections flexipages
+│   │   ├── billing/                    # 17 billing pages (billing schedules, invoice, usage policies, utility bar)
+│   │   ├── billing_ui/                 # 9 pages for the custom billing console (billing_ui=true; the Collections Dashboard page ships in unpackaged/post_billing_ui with its tab)
+│   │   ├── collections/                # 3 collections pages
 │   │   ├── constraints/                # RLM_Asset_Action_Source_Record_Page
-│   │   ├── docgen/                     # RLM_QuantumBit_Quote (ServiceDocument type)
-│   │   ├── payments/                   # RLM_Account_Record_Page (payments override) + 1 other
-│   │   ├── quantumbit/                 # 19 QB-specific pages (billing schedules, usage, etc.)
-│   │   ├── tso/                        # 6 TSO-specific overrides
-│   │   ├── utils/                      # RLM_Home_Page_Default
-│   │   └── prm_pricing/                # Channel Program record pages
+│   │   ├── payments/                   # RLM_Account_Record_Page (payments override) + 2 others
+│   │   ├── prm_pricing/                # 2 Channel Program record pages
+│   │   └── quantumbit/                 # 4 QB pages (Account override, default home page, transaction journal, usage summary)
 │   └── patches/                        # YAML patch files for additive/positional changes
-│       ├── approvals/
-│       │   └── RLM_Quote_Record_Page.yml
-│       ├── billing/
-│       │   └── RLM_Quote_Record_Page.yml
-│       ├── constraints/
-│       ├── docgen/
-│       │   └── RLM_Quote_Record_Page.yml
-│       ├── payments/
-│       ├── quantumbit/
-│       ├── tso/
-│       ├── utils/
-│       │   └── RLM_Account_Record_Page.yml
-│       └── prm_pricing/
-│           ├── RLM_Account_Record_Page.yml
-│           └── RLM_Quote_Record_Page.yml
+│       ├── approvals/                  # RLM_Quote_Record_Page
+│       ├── asset_lifecycle_actions/    # Asset, Opportunity and Quote record pages
+│       ├── billing/                    # RLM_Account_Record_Page, RLM_Billing_Account_Record_Page
+│       ├── billing_ui/                 # 3 pages (billing account, collections account, order)
+│       ├── constraints/                # RLM_Product_Record_Page
+│       ├── docgen/                     # RLM_Quote_Record_Page
+│       ├── guidedselling/              # RLM_Product_Record_Page
+│       ├── large_stx/                  # Account, Order and Quote record pages
+│       ├── personas/                   # RLM_Quote_Record_Page
+│       ├── prm_pricing/                # RLM_Account_Record_Page, RLM_Quote_Record_Page
+│       ├── quantumbit/                 # RLM_Home_Page_Default
+│       ├── tso/                        # RLM_Billing_Home_Page, RLM_Collections_Account_Record_Page
+│       └── utils/                      # Account, Opportunity and Quote record pages
 ├── layouts/
-│   ├── base/                           # 17 base layouts (moved from force-app/main/default/layouts/)
+│   ├── base/                           # 18 base layouts (moved from force-app/main/default/layouts/)
 │   ├── billing/                        # 3 billing-specific layouts
 │   └── constraints/                    # 2 constraints overrides (OrderItem, QuoteLineItem)
 ├── applications/
 │   ├── base/                           # RLM_Revenue_Cloud.app-meta.xml (core/minimal)
 │   ├── quantumbit/                     # RLM_Revenue_Cloud QB variant (selected when quantumbit=true)
 │   ├── tso/                            # RLM_Revenue_Cloud TSO variant (selected when tso=true)
+│   ├── patches/                        # RLM_Revenue_Cloud actionOverrides: billing, payments, rates, prm_pricing;
+│   │                                   #   billing_ui/standard__CollectionConsole: Collections Dashboard tab (conditional-app nav patch)
 │   └── conditional/
-│       ├── billing/                    # standard__BillingConsole (conditional)
+│       ├── billing/                    # standard__BillingConsole (billing=true)
+│       ├── billing_ui/                 # standard__BillingConsole variant (billing_ui=true)
 │       └── collections/                # CollectionConsole + Receivables Management (conditional)
 ├── objects/
-│   ├── base/                           # Compact layouts and list views from force-app
-│   │   ├── Asset/
-│   │   │   ├── compactLayouts/RLM_Asset_Compact_Layout.compactLayout-meta.xml
-│   │   │   └── listViews/All_Assets.listView-meta.xml
-│   │   ├── Product2/listViews/All_Products.listView-meta.xml
-│   │   └── Quote/compactLayouts/RLM_Quote_Compact_Layout.compactLayout-meta.xml
+│   ├── base/                           # Object UX bindings, compact layouts and list views from force-app
+│   │   ├── Asset/, Contract/, Order/, OrderItem/, Quote/, QuoteLineItem/,
+│   │   │   FulfillmentOrderLineItem/   # <Object>.object-meta.xml (actionOverrides, compactLayoutAssignment)
+│   │   ├── Asset/compactLayouts/, Contract/compactLayouts/, Quote/compactLayouts/
+│   │   └── Account/, Asset/, Contact/, Contract/, Order/, Product2/ listViews/
 │   ├── billing/                        # Billing-specific (active when billing=true)
 │   │   ├── Account/compactLayouts/RLM_Billing_Account_Compact_Layout.compactLayout-meta.xml
 │   │   ├── BillingScheduleGroup/listViews/RLM_All_Billing_Schedule_Groups.listView-meta.xml
 │   │   ├── Invoice/listViews/RLM_Failed_Invoices.listView-meta.xml
-│   │   └── TransactionJournal/compactLayouts/RLM_Transaction_Journal_Compact_Layout.compactLayout-meta.xml
+│   │   └── TransactionJournal/ (compact layout + object UX bindings)
 │   └── collections/                    # Collections (active when collections=true)
 │       └── CollectionPlan/listViews/RLM_All_Collection_Plans.listView-meta.xml
 └── profiles/
     ├── base/                           # Full canonical profiles with all layout assignments
     │   ├── Admin.profile-meta.xml
-    │   └── RLM Custom Partner Community User.profile-meta.xml
+    │   ├── RLM Custom Partner Community User.profile-meta.xml
+    │   └── RLM Sales Representative.profile-meta.xml
     └── patches/
         ├── billing/Admin.yml           # Adds billing layout assignments (billing=true)
         ├── constraints/Admin.yml       # No-op (layout content changes, names unchanged)
         └── prm/
             └── RLM Custom Partner Community User.yml   # Adds PRM layout assignments (prm=true)
 ```
+
+There is no `templates/flexipages/standalone/tso/`. The `tso` tier exists in the
+standalone order (`_STANDALONE_ORDER`) but no directory backs it, so it contributes
+nothing; the `utils` tier is in the order too (gated on `quantumbit`) with no
+directory. TSO flexipage behavior is the two patches in `patches/tso/` plus the TSO
+application template.
 
 ---
 
@@ -138,10 +141,30 @@ templates/
 1. Base pages from `templates/flexipages/base/`
 2. Feature standalone overrides applied in deploy order:
    `payments → billing → billing_ui → quantumbit → tso → constraints → utils → docgen → approvals → collections → prm_pricing`
-   *(Canonical order defined in `tasks/rlm_ux_utils._STANDALONE_ORDER`; all three tasks — assembly, retrieve, writeback — use this shared constant)*
+   (only tiers whose directory exists under `templates/flexipages/standalone/` contribute: today `payments`, `billing`, `billing_ui`, `quantumbit`, `constraints`, `collections`, `prm_pricing`)
+   *(Canonical order defined in `scripts/ux/_flags._STANDALONE_ORDER`; assembly, retrieve, diff and writeback all use this shared constant)*
 
 **Patch application** (additive, in deploy order):
-`quantumbit → utils → guidedselling → billing → billing_ui → payments → approvals → docgen → tso → constraints → collections → prm_pricing`
+`quantumbit → utils → asset_lifecycle_actions → guidedselling → billing → billing_ui → payments → approvals → docgen → tso → constraints → large_stx → collections → personas → prm_pricing`
+*(Canonical order defined in `scripts/ux/_flags.FLEXIPAGE_PATCH_ORDER`)*
+
+**Tier gates**: each standalone directory and patch directory is keyed by a
+*gate*, the flags that must all be true for it to be assembled. A gate mirrors
+the `when:` of the `cumulusci.yml` steps that deploy the metadata the tier
+references, so a page never names a field, action or page the build did not
+deploy. Most gates are the tier's own flag; three are compound:
+
+| Tier | Gate | Deploy steps it mirrors |
+|---|---|---|
+| `approvals` (patch) | `quantumbit and approvals` | `prepare_approvals` → `deploy_post_approvals` |
+| `prm_pricing` (standalone, patch, `RLM_Revenue_Cloud` app patch) | `prm and prm_pricing` | `deploy_post_prm_pricing` |
+| `asset_lifecycle_actions` (patch) | `quantumbit and asset_lifecycle_actions` | `prepare_quantumbit` → `deploy_post_asset_lifecycle_actions` |
+
+The `docgen` patch adds only the docgen action (`Quote.RLM_Create_Proposal`).
+The approval action and approval-tracking fields it once also inserted live in
+`unpackaged/post_approvals/`, so they come from the `approvals` patch alone and a
+docgen build without approvals references none of them.
+`tests/test_ux_tool.py` checks the compound gates against `cumulusci.yml`.
 
 **Skip rule**: `EmailTemplatePage` type flexipages cannot be deployed via Metadata API
 (platform restriction). During assembly, these pages are skipped, each skip is logged as a
@@ -155,7 +178,7 @@ created at runtime by `create_approval_email_templates`.
 
 ```yaml
 feature: approvals          # Informational label
-feature_flag: quantumbit    # Controls whether this patch group is active (checked at CCI level, not in YAML; must be a UX_KNOWN_FLAGS name)
+feature_flag: approvals     # Informational only: the gate in scripts/ux/_flags.FLEXIPAGE_PATCH_ORDER decides whether the patch applies
 patches:
   - type: insert_action
     after: "CreateContract"   # Insert after this action value; omit to append
@@ -176,8 +199,8 @@ patches:
       - "QuoteLineItem.RLM_Distributor_Discount_Percent__c"
 
   - type: add_facet_field
-    facet: "Quote Information"           # Label of the target facet region
-    after: "Description"                 # Insert after this field; omit to append
+    facet: "Quote Information"           # Section label; describes the patch only
+    after: "Description"                 # Required: insert after this field in its column
     fields:
       - "RLM_Approval_Status__c"
       - "RLM_Payment_Terms__c"
@@ -213,9 +236,27 @@ No patching — layouts are copied as-is.
 - `quantumbit=true` → `templates/applications/quantumbit/`
 - fallback → `templates/applications/base/`
 
+Non-TSO builds then apply the `actionOverrides` patches in
+`templates/applications/patches/{feature}/`, in the order and with the gates of
+`scripts/ux/_flags.APP_PATCH_ORDER`: `billing`, `payments`, `rates`, and
+`prm_pricing` (gated on `prm and prm_pricing`, like its Channel Program pages).
+The TSO template already carries its overrides.
+
 **Conditional standalone apps** (copied when their flag is active):
-- `standard__BillingConsole` — when `billing=true`
+- `standard__BillingConsole` — when `billing=true` (`conditional/billing/`) or `billing_ui=true` (`conditional/billing_ui/`)
 - `standard__CollectionConsole`, `RLM_Receivables_Management` — when `collections=true`
+
+A conditional app then takes the navigation patches of `scripts/ux/_flags.CONDITIONAL_APP_PATCH_ORDER`
+whose gate is on: `templates/applications/patches/{feature}/{app}.patch.xml`, holding bare `<tabs>` and
+console `<mappings>` elements (anything else fails the assembly). A tab is added after the app's last
+tab and a mapping in tab-name order; entries already there are skipped. `billing_ui` adds the
+Collections Dashboard tab (shipped in `unpackaged/post_billing_ui`) to `standard__CollectionConsole`,
+so the tab is named only in a build that has both `collections` and `billing_ui`.
+
+The tab itself deploys with `deploy_post_billing_ui` (`prepare_billing`, step 13), before the UX step
+(30) in `prepare_rlm_org`. On an existing org, deploy the `billing_ui` bundle before running
+`assemble_and_deploy_ux` with `billing_ui` on, as most `billing_ui` pages already require (7 of the 9
+place components from that bundle): an app naming a tab the org does not have fails to deploy.
 
 ### Profiles
 
@@ -223,8 +264,10 @@ No patching — layouts are copied as-is.
 - Early-stage profiles in `force-app/main/default/profiles/` and `unpackaged/post_*/profiles/`
   are **stripped** of `layoutAssignment` and `applicationVisibilities` elements. They deploy
   at step 5 with only `classAccesses` (and other non-personalization grants).
-- At step 29, `_assemble_profiles` reads the **base template** (full layout assignments +
-  app visibility) from `templates/profiles/base/` and applies feature patches:
+- At step 30, `_assemble_profiles` reads the **base template** (full layout assignments +
+  app visibility) from `templates/profiles/base/` and applies feature patches.
+  `RLM Sales Representative` is assembled only when `personas=true`
+  (`_flags.PERSONAS_PROFILES`); the other two base profiles always are.
 
 | Patch file | Activates when | Effect |
 |---|---|---|
@@ -237,7 +280,7 @@ No patching — layouts are copied as-is.
 Simple feature-conditional copy from `templates/objects/{feature}/` into
 `post_ux/objects/{ObjectName}/{subtype}/`. No patching.
 
-Copy order: `base` (always) → `billing` → `tso` → `collections`
+Copy order: `base` (always) → `billing` → `tso` → `collections` (there is no `templates/objects/tso/` today, so that tier adds nothing)
 
 > **Collections note**: The `RLM_All_Collection_Plans` list view lives at
 > `templates/objects/collections/CollectionPlan/listViews/` and targets the **native
@@ -267,14 +310,13 @@ cci task run assemble_and_deploy_ux [options]
 
 ```bash
 # Assemble and deploy everything (production use via prepare_ux flow)
-# (no --org flag — deploys to your DEFAULT cci org)
-cci task run assemble_and_deploy_ux
+cci task run assemble_and_deploy_ux --org beta
 
 # Dry-run: assemble only, no deploy (local — no org needed)
 cci task run assemble_and_deploy_ux -o deploy false
 
-# Regenerate a single flexipage (deploys to your DEFAULT cci org; no --org flag)
-cci task run assemble_and_deploy_ux \
+# Regenerate a single flexipage
+cci task run assemble_and_deploy_ux --org beta \
     -o metadata_name RLM_Quote_Record_Page.flexipage-meta.xml
 
 # Regenerate and inspect a profile without deploying (local; no org needed)
@@ -294,7 +336,7 @@ cci flow run prepare_ux --org dev-sb0
 ```
 
 Two-step flow: runs `assemble_and_deploy_ux` (full assembly + deploy) then
-`reorder_app_launcher`. Runs as step 29 of `prepare_rlm_org` when `ux=true`.
+`reorder_app_launcher`. Runs as step 30 of `prepare_rlm_org` when `ux=true`.
 
 ---
 
@@ -302,57 +344,75 @@ Two-step flow: runs `assemble_and_deploy_ux` (full assembly + deploy) then
 
 When UX changes are made directly in the org (e.g. rearranging components on a
 Lightning page), the templates need to be updated to match. The drift capture and
-writeback workflow automates this.
+writeback workflow automates this. It runs without CCI through
+`scripts/ux/ux_tool.py` and addresses the org by its **sf CLI** alias or username
+(`--target-org`), never a CCI alias. Full option reference: `scripts/ux/README.md`.
+
+These commands take their feature flags from
+`unpackaged/post_ux/assembly_manifest.json`, the record of the last assembly, so
+they compare against what was assembled and deployed rather than the
+`cumulusci.yml` defaults (which they fall back to when no manifest exists).
+`--flag name=value` overrides a recorded value.
 
 ### Workflow
 
 ```
-1. capture_ux_drift  — retrieve org state, diff against templates
+1. capture-drift  — retrieve org state, diff against templates
 2. (review drift_report.json)
-3. apply_ux_drift    — writeback to templates, re-assemble, verify zero drift
+3. apply-drift    — writeback to templates, diff against the org state, re-assemble
 ```
 
-### `capture_ux_drift` flow
+### `capture-drift`
 
 ```bash
-cci flow run capture_ux_drift --org dev-sb0
+python scripts/ux/ux_tool.py capture-drift --target-org <sf_alias>
 ```
 
 Steps:
-1. `retrieve_ux_from_org` — retrieves live flexipages from the org into `unpackaged/post_ux/`
-2. `diff_ux_templates` — compares retrieved state against assembled output, writes `drift_report.json`
+1. `retrieve` — retrieves live flexipages from the org into `unpackaged/post_ux/`
+2. `diff` — compares retrieved state against assembled output, writes `drift_report.json`
 
-### `apply_ux_drift` flow
+Add `--fail-on-drift` to exit 1 when any page differs.
+
+### `apply-drift`
 
 ```bash
-cci flow run apply_ux_drift --org dev-sb0
+python scripts/ux/ux_tool.py apply-drift
 ```
 
-Steps:
-1. `writeback_ux_templates` (dry_run=false) — reverse-applies patches to compute new base templates
-2. `assemble_and_deploy_ux` (deploy=false) — re-assembles from updated templates
-3. `diff_ux_templates` — verifies zero drift between assembled output and org state
+Needs no org: it works from the state `capture-drift` left in `unpackaged/post_ux/`.
 
-### `writeback_ux_templates` task
+Steps:
+1. `writeback --apply` — reverse-applies patches to compute new base templates
+   (flexipages only: `capture-drift` retrieves no layouts)
+2. `diff` — compares the updated templates against the org state still in
+   `unpackaged/post_ux/` and reports any drift writeback could not resolve
+   (with `--fail-on-drift`, exit 1)
+3. `assemble` (no deploy) — re-assembles `unpackaged/post_ux/` from the updated templates
+
+The diff runs before re-assembly because assembly overwrites the org state.
+
+### `writeback`
 
 ```bash
 # Dry-run (default) — shows what would change without modifying templates
-cci task run writeback_ux_templates --org dev-sb0
+python scripts/ux/ux_tool.py writeback
 
 # Execute writeback
-cci task run writeback_ux_templates -o dry_run false --org dev-sb0
+python scripts/ux/ux_tool.py writeback --apply
 
 # Single page
-cci task run writeback_ux_templates \
-    -o metadata_name RLM_Order_Record_Page.flexipage-meta.xml \
-    -o dry_run false --org dev-sb0
+python scripts/ux/ux_tool.py writeback \
+    --name RLM_Order_Record_Page.flexipage-meta.xml --apply
 ```
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-o dry_run` | `true` | Set `false` to actually write back templates |
-| `-o metadata_name` | (none) | Process a single file |
-| `-o metadata_type` | `all` | `all`, `flexipages`, or `layouts` |
+| `--apply` | off (dry run) | Actually write back templates |
+| `--name` | (none) | Process a single flexipage |
+
+Writeback handles flexipages only (`retrieve` fetches no layouts) and keeps no
+backup copies: review the result with `git diff templates/` and revert with git.
 
 ### Writeback Algorithm
 
@@ -369,8 +429,6 @@ For flexipages with active patches:
 For standalone flexipages (no patches): copy org file directly to the standalone
 template directory.
 
-For layouts: resolve tier ownership (base → billing → constraints, last-wins) and
-copy the org file to the correct template directory.
 
 Profile writeback is not automated — profile changes require manual review and
 are applied with oversight.
@@ -406,11 +464,11 @@ before assembly). Do not hand-edit files here; edit the templates instead.
 unpackaged/post_ux/
 ├── assembly_manifest.json     # Assembly run metadata: timestamp, flags, all items
 ├── drift_report.json          # Drift analysis output (git-ignored)
-├── flexipages/                # ~53 assembled flexipages (EmailTemplatePage types excluded)
-├── layouts/                   # 19 assembled layouts (17 base + 2–3 feature variants)
-├── applications/              # 1–3 app files depending on active features
-├── objects/                   # compactLayouts + listViews organized by object
-└── profiles/                  # 2 assembled profiles
+├── flexipages/                # assembled flexipages (62 in the committed output; EmailTemplatePage types excluded)
+├── layouts/                   # assembled layouts (21 committed: 18 base + 3 billing; constraints overrides replace two base files)
+├── applications/              # RLM_Revenue_Cloud plus the conditional apps for active flags
+├── objects/                   # object UX bindings, compactLayouts + listViews organized by object
+└── profiles/                  # assembled profiles (3 in the committed output; RLM Sales Representative assembles only when personas=true, so 2 otherwise)
 ```
 
 ### assembly_manifest.json
@@ -424,40 +482,23 @@ Written on every run. Contains:
 
 ## `.forceignore` Entries
 
-The following paths are excluded from feature-package deploys. The files are preserved for
-reference but are deployed exclusively via `prepare_ux`:
+`.forceignore` keeps the UX metadata that moved to `templates/` out of the early deploys
+(`deploy_full`, `deploy_pre` and the feature `deploy_post_*` tasks), so that metadata
+reaches an org only through `prepare_ux`. Read the file itself for the authoritative list.
+In summary it excludes:
 
-```
-# Flexipages
-unpackaged/post_billing/flexipages
-unpackaged/post_constraints/flexipages
-unpackaged/post_payments/flexipages
-unpackaged/post_utils/flexipages
-unpackaged/post_tso/flexipages
-unpackaged/post_docgen/flexipages
-unpackaged/post_quantumbit/flexipages
-unpackaged/post_collections/flexipages
+- `force-app/main/default/flexipages` and `force-app/main/default/layouts`
+- the object-meta bindings for Asset, Contract, Quote, Order, OrderItem, QuoteLineItem and
+  FulfillmentOrderLineItem, and the Asset, Contract and Quote compact layouts and the
+  Asset and Product2 list views, all now under `templates/objects/base/` (the Account, Contact,
+  Contract and Order list views there are not `.forceignore` entries)
 
-# Layouts
-unpackaged/post_billing/layouts
-unpackaged/post_constraints/layouts
+Separately, `.forceignore` also lists the two `EmailTemplatePage` approval flexipages in
+`unpackaged/post_approvals/flexipages/`. Those are never deployed by any path (a platform
+restriction; see below).
 
-# Applications
-unpackaged/post_billing/applications
-unpackaged/post_tso/applications
-unpackaged/post_quantumbit/applications
-unpackaged/post_collections/applications
-
-# Profiles
-unpackaged/post_quantumbit/profiles
-
-# Compact layouts and list views (moved to templates/objects/)
-unpackaged/post_billing/objects/Account/compactLayouts
-unpackaged/post_billing/objects/TransactionJournal/compactLayouts
-unpackaged/post_billing/objects/BillingScheduleGroup
-unpackaged/post_billing/objects/Invoice/listViews
-unpackaged/post_collections/objects/listViews
-```
+The earlier per-feature `unpackaged/post_*/flexipages|layouts|applications` exclusions no
+longer apply: those directories were removed when their content moved to `templates/`.
 
 ---
 
@@ -467,7 +508,7 @@ unpackaged/post_collections/objects/listViews
 
 `RLM_Quote_Discount_Approval_Template` and `RLM_Quote_Payment_Terms_Approval_Template` are
 `EmailTemplatePage` type and **cannot be deployed via Metadata API**. The assembly task
-detects this type and silently skips them. These pages are created at runtime by
+detects this type and skips them with a logged warning. These pages are created at runtime by
 `create_approval_email_templates` via SFDMU + REST API.
 
 ### Collections objects path
@@ -479,15 +520,17 @@ assembled into `post_ux/objects/CollectionPlan/listViews/` only when `collection
 
 ### tso=true not yet validated
 
-The `tso` flexipage standalone overrides and `RLM_Revenue_Cloud` TSO application variant have
-been moved to `templates/` but have not yet been tested in a live TSO org. See the test plan
-below.
+The `RLM_Revenue_Cloud` TSO application variant and the two `tso` flexipage patches
+(`RLM_Billing_Home_Page`, `RLM_Collections_Account_Record_Page`) live in `templates/`.
+This document records no live TSO run of them. See the test plan below.
 
 ---
 
 ## Test Plan
 
 ### Phase 1 — Baseline (tso=false) ✅ Completed
+
+*Results below were recorded when the phase ran; they were not re-measured on 2026-11-26, and the item counts predate later template changes.*
 
 | Test | Org | Result |
 |------|-----|--------|
@@ -517,7 +560,9 @@ Verify that setting `ux=false` completely skips `prepare_ux` with no side effect
 TSO introduces:
 - `RLM_Revenue_Cloud.app-meta.xml` from `templates/applications/tso/` (different tab set,
   custom branding)
-- 6 standalone TSO flexipage overrides from `templates/flexipages/standalone/tso/`
+- 2 TSO flexipage patches from `templates/flexipages/patches/tso/` (the Billing Cases
+  components on `RLM_Billing_Home_Page` and the `RLM_Collections_Account_Record_Page`
+  Disputes tab), applied on top of the billing_ui pages
 - TSO-specific profile app visibility differences
 - App Launcher ordering handled dynamically by `reorder_app_launcher` (no static appMenu)
 
@@ -531,15 +576,18 @@ TSO introduces:
 3. Verify:
    - `unpackaged/post_ux/applications/RLM_Revenue_Cloud.app-meta.xml` comes from
      `templates/applications/tso/` (not quantumbit variant)
-   - All 6 TSO flexipage variants are selected over their quantumbit counterparts
+   - The `tso` patches appear in the `patches` list of `RLM_Billing_Home_Page` and
+     `RLM_Collections_Account_Record_Page` in `assembly_manifest.json` (needs the
+     `billing_ui` flag too, since those pages come from the `billing_ui` tier)
    - Assembly manifest shows `tso: true` in `feature_flags`
 4. Deploy and verify in the org UI:
    - TSO-specific Lightning pages load without component errors
    - All record pages function correctly with TSO field/component additions
 
-**TSO flexipages to validate** (from `templates/flexipages/standalone/tso/`):
-Review each against the previous `unpackaged/post_tso/flexipages/` reference to ensure
-content parity.
+**TSO flexipages to validate** (needs a live TSO-shaped org, where the extended Dispute
+object with `InvoiceId`/`CaseId` exists): confirm the Billing Cases cards render on the
+Billing home page and the Disputes tab of the Collections account page without
+`ApiQueryException`. The patch files state this rationale in their headers.
 
 ---
 
@@ -548,7 +596,7 @@ content parity.
 After Phases 2 and 3 pass independently:
 
 1. Run `cci flow run prepare_rlm_org --org <fresh-org>` end-to-end
-2. Confirm all UX deploys succeed at step 29
+2. Confirm all UX deploys succeed at step 30
 3. Spot-check record pages in the org UI:
    - Quote Record Page: all actions present in correct order
    - Profile layout assignments: Admin profile can open all expected record pages
@@ -570,8 +618,8 @@ Review `unpackaged/post_ux/` and `unpackaged/post_ux/assembly_manifest.json`.
 ### Regenerate a single item
 
 ```bash
-# Single flexipage (also deploys it — to your DEFAULT cci org; no --org flag)
-cci task run assemble_and_deploy_ux \
+# Single flexipage (also deploys it)
+cci task run assemble_and_deploy_ux --org beta \
     -o metadata_name RLM_Quote_Record_Page.flexipage-meta.xml
 
 # Single layout, no deploy (local; no org needed)
@@ -599,23 +647,28 @@ rm -rf .sf/orgs/<org-id>/localSourceTracking
 ### Capture and apply org drift
 
 ```bash
-# Step 1: Capture drift (retrieve + diff)
-cci flow run capture_ux_drift --org dev-sb0
+# Step 1: Capture drift (retrieve + diff); sf CLI alias, not a CCI alias
+python scripts/ux/ux_tool.py capture-drift --target-org <sf_alias>
 
 # Step 2: Review the drift report
 cat unpackaged/post_ux/drift_report.json | python3 -m json.tool
 
-# Step 3: Apply drift to templates (writeback + reassemble + verify)
-cci flow run apply_ux_drift --org dev-sb0
+# Step 3: Apply drift to templates (writeback, diff against the org state, reassemble)
+python scripts/ux/ux_tool.py apply-drift --fail-on-drift
 
-# Step 4: Verify zero drift
-# The apply_ux_drift flow re-runs diff_ux_templates as its final step.
-# If the drift report shows no differences, the writeback succeeded.
+# Step 4: Check the result
+# Exit 0 means the updated templates reproduce the org state; exit 1 means some
+# drift remains — see unpackaged/post_ux/drift_report.json.
 ```
 
 ### Adding a new patch type or flexipage
 
 1. Add or edit the YAML patch file in `templates/flexipages/patches/{feature}/`
 2. Run `cci task run assemble_and_deploy_ux -o metadata_name <pagename>.flexipage-meta.xml -o deploy false` (dry-run; local, no org)
-3. Inspect the output file and compare to the reference in `unpackaged/post_*/flexipages/`
+3. Inspect the output file and compare to the page it patches in `templates/flexipages/base/` or the matching `standalone/` tier
 4. When satisfied, run without `-o deploy false` to deploy
+
+A new patch **type** is one `PatchOp` entry in `FLEXIPAGE_OPS`
+(`scripts/ux/_patch_ops.py`): its apply, reverse, describe and refresh functions.
+Assembly, writeback and the patch-file refresh all dispatch through that table, so
+nothing else needs to change.

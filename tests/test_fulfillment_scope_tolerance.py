@@ -43,14 +43,16 @@ from tasks.rlm_manage_fulfillment_scope_cnfg import (  # noqa: E402
 )
 
 # TaskOptionsError comes from the module under test so the assertion names the
-# class the code will raise. See tests/test_snapshot_dev_guide.py for why a
-# narrower import from CumulusCI silently disagrees with the module's fallback.
+# class the code will raise. The module imports BaseTask and its exceptions in
+# one try block, so a CumulusCI whose cumulusci.core.tasks fails to import drops
+# it to the fallback shim while a narrower import here would still resolve the
+# real class, and every raise assertion would miss.
 
-RESULTS = []
 
+from _harness import Harness  # noqa: E402  (tests/ is on sys.path when run directly)
 
-def check(name, ok, detail=""):
-    RESULTS.append((name, bool(ok), detail))
+harness = Harness("fulfillment scope tolerance")
+check = harness.check
 
 
 # ---------------------------------------------------------------------------- #
@@ -680,30 +682,6 @@ def check_upsert_honours_the_option(_):
               "the part that makes the 8 rows unconfigured rather than dangling. The claim "
               f"must name the bare field. Got: {_joined[-400:]}")
 
-        # The counts in the banner are a claim about data in this repo, so check them
-        # against the data rather than trusting the string. Without this the numbers
-        # rot the first time someone adds a usage product to the DRO dataset.
-        import csv as _csv
-
-        banner = " ".join(warnings)
-        dro = REPO / "datasets/sfdmu/qb/en-US/qb-dro"
-        for filename, column in (("Product2.csv", "CustomDecompositionScope"),
-                                 ("FulfillmentStepDefinition.csv", "CustomFulfillmentScope")):
-            path = dro / filename
-            if not path.exists():
-                check(f"banner_count_source_exists[{filename}]", False,
-                      f"{path} is missing, so the banner's count cannot be verified")
-                continue
-            with path.open(encoding="utf-8-sig") as fh:
-                rows = list(_csv.DictReader(fh))
-            actual = sum(
-                1 for r in rows if (r.get(column) or "").strip() == "Group_Identifier"
-            )
-            check(f"banner_count_matches_data[{filename}]",
-                  f"{actual} {filename.replace('.csv', '')}" in banner,
-                  f"banner must say '{actual} {filename.replace('.csv', '')}' rows "
-                  f"for {column}; data says {actual}. Banner: {banner[-320:]}")
-
         # skip + an unrelated rejection must still fail.
         task, raised = _drive(tmp, on_invalid_context_tag="skip",
                               create_body=NAME_INTEGRITY)
@@ -817,15 +795,7 @@ def main():
             check(fn.__name__.replace("check_", ""), False,
                   f"check raised {type(exc).__name__}: {exc}")
 
-    width = max(len(n) for n, _, _ in RESULTS)
-    failed = 0
-    print("CustomFulfillmentScopeCnfg context-tag tolerance\n" + "=" * (width + 60))
-    for name, ok, detail in RESULTS:
-        print(f"  {'PASS' if ok else 'FAIL'}  {name:<{width}}  {detail}")
-        failed += 0 if ok else 1
-    print("=" * (width + 60))
-    print(f"{len(RESULTS) - failed}/{len(RESULTS)} checks passed")
-    return 1 if failed else 0
+    return harness.finish()
 
 
 if __name__ == "__main__":

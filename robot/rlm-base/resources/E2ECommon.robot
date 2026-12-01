@@ -11,6 +11,8 @@ Library           ${EXECDIR}/robot/rlm-base/resources/WebDriverManager.py    WIT
 Library           ${EXECDIR}/robot/rlm-base/resources/ChromeOptionsHelper.py
 Library           ${EXECDIR}/robot/rlm-base/resources/ChromeDebugHelper.py
 Library           ${EXECDIR}/robot/rlm-base/resources/SalesforceAPI.py    WITH NAME    SalesforceAPI
+Library           ${EXECDIR}/robot/rlm-base/resources/SessionUrlGuard.py
+Library           ${EXECDIR}/robot/rlm-base/resources/RecordActionHelper.py
 
 *** Variables ***
 ${ORG_ALIAS}                ${EMPTY}
@@ -19,6 +21,13 @@ ${PAUSE_FOR_RECORDING}      false
 ${PAGE_LOAD_TIMEOUT}        30s
 ${LIGHTNING_RENDER_WAIT}    3s
 ${SCREENSHOT_COUNTER}       ${0}
+# Quote.CalculationStatus groups (264 picklist). Any value ending in "Failed" also counts as
+# failed; see Wait For Quote Calculation.
+@{QUOTE_CALC_FAILED}        SaveFailedOrIncomplete    QuoteRequestPartiallySaved    PartialSaveSuccess
+@{QUOTE_CALC_PRICED}        CompletedWithPricing    CompletedWithTax    TaxCalculationSuccess
+# RLM_CreateContractFromQuote's contract-price choices: option label (before its colon) → choice API name.
+&{CONTRACT_PRICE_CHOICES}   Net Unit Price=ContractUsingNetUnitPriceChoice    Discount=ContractUsingDiscountChoice
+...                         None=ContractOnlyChoice
 
 *** Keywords ***
 
@@ -45,6 +54,7 @@ _Open Chrome Headed
     ELSE
         Create Webdriver    Chrome    options=${options}
     END
+    Allow Synthetic Shadow Element References
     Go To    about:blank
 
 _Open Chrome Headless
@@ -57,6 +67,7 @@ _Open Chrome Headless
     ELSE
         Create Webdriver    Chrome    options=${options}
     END
+    Allow Synthetic Shadow Element References
     Go To    about:blank
 
 Close Browser For E2E
@@ -65,50 +76,32 @@ Close Browser For E2E
 
 # ── Navigation ───────────────────────────────────────────────────────
 
-Get Authenticated Url
-    [Documentation]    Gets an authenticated URL for a Lightning page path using
-    ...    \`sf org open --url-only\`. Returns the full URL with session token.
-    ...    URL-handling steps are wrapped in Set Log Level NONE to prevent the
-    ...    session token from leaking into Robot log.html/CI artifacts.
+Navigate To Authenticated Page
+    [Documentation]    Opens a Lightning page path in the browser, logged in through a one-time
+    ...    \`sf org open --url-only\` session. SessionUrlGuard.py keeps that URL inside
+    ...    Python (never a Robot variable, argument or return value) and redacts it from
+    ...    failures, so the session token cannot reach output.xml, log.html or CI artifacts.
     [Arguments]    ${page_path}
     Run Keyword If    "${ORG_ALIAS}" == ""    Fail    msg=ORG_ALIAS must be set
-    ${prev_level}=    Set Log Level    NONE
-    ${result}=    Run Process    sf    org    open    -o    ${ORG_ALIAS}    --url-only    -p    ${page_path}    shell=False
-    Run Keyword If    ${result.rc} != 0    Set Log Level    ${prev_level}
-    Run Keyword If    ${result.rc} != 0    Fail    msg=sf org open failed: ${result.stderr}
-    ${raw}=    Strip String    ${result.stdout}
-    ${raw}=    Evaluate    $raw.replace(chr(10), ' ').replace(chr(13), ' ').strip()
-    ${url}=    Evaluate    $raw.split('with the following URL:')[-1].strip() if 'with the following URL:' in $raw else $raw
-    ${url}=    Strip String    ${url}
-    Set Log Level    ${prev_level}
-    RETURN    ${url}
+    Go To Authenticated Page    ${ORG_ALIAS}    ${page_path}
 
 Navigate To App
     [Documentation]    Navigates to a Salesforce Lightning app by its display name.
-    ...    Uses /lightning/app/<DeveloperName> with an authenticated URL.
+    ...    Uses /lightning/app/<DeveloperName> with an authenticated session.
     ...    The DeveloperName is derived by replacing spaces with underscores
     ...    and prepending the RLM namespace prefix.
-    ...    Set Log Level NONE wraps both URL retrieval and navigation to prevent
-    ...    the session token from appearing in Robot log.html/CI artifacts.
     [Arguments]    ${app_name}
     ${app_api_name}=    Evaluate    'RLM_' + $app_name.replace(' ', '_')
-    ${prev_level}=    Set Log Level    NONE
-    ${url}=    Get Authenticated Url    /lightning/app/c__${app_api_name}
-    Go To    ${url}
-    Set Log Level    ${prev_level}
+    Navigate To Authenticated Page    /lightning/app/c__${app_api_name}
     Wait Until Page Contains Element    css:body    timeout=${PAGE_LOAD_TIMEOUT}
     Sleep    ${LIGHTNING_RENDER_WAIT}    reason=Allow app to load
     Log    Navigated to app: ${app_name}
 
 Navigate To Record
-    [Documentation]    Navigates to a Salesforce record page by SObject type and Id.
-    ...    Set Log Level NONE wraps both URL retrieval and navigation to prevent
-    ...    the session token from appearing in Robot log.html/CI artifacts.
+    [Documentation]    Navigates to a Salesforce record page by SObject type and Id,
+    ...    through an authenticated session that is never logged.
     [Arguments]    ${sobject}    ${record_id}
-    ${prev_level}=    Set Log Level    NONE
-    ${url}=    Get Authenticated Url    /lightning/r/${sobject}/${record_id}/view
-    Go To    ${url}
-    Set Log Level    ${prev_level}
+    Navigate To Authenticated Page    /lightning/r/${sobject}/${record_id}/view
     Wait Until Page Contains Element    css:body    timeout=${PAGE_LOAD_TIMEOUT}
     Sleep    ${LIGHTNING_RENDER_WAIT}    reason=Allow Lightning to finish rendering
 
@@ -182,89 +175,20 @@ Click Record Page Tab
 # ── QuickAction / Highlights Panel ──────────────────────────────────
 
 Click Highlights Panel Action
-    [Documentation]    Clicks an action button in the Lightning record page highlights
-    ...    panel or actions menu. Tries the visible button first, then falls back
-    ...    to the overflow "More Actions" menu, then to shadow DOM JS traversal.
+    [Documentation]    Clicks a record page action (highlights-panel actions ribbon, then its
+    ...    "Show more actions" menu) once the ribbon has settled: the same button nodes and
+    ...    labels for 1.5 s, re-checked in the same JavaScript call that clicks
+    ...    (RecordActionHelper.py). An action not there yet is looked for again for up to 60 s.
+    ...    The ribbon renders late on a new browser's first visit and can re-render, so a fixed
+    ...    wait either ran out or clicked a replaced node (pack 431). Fails naming what the
+    ...    ribbon and menu showed.
     [Arguments]    ${action_label}
-    # Try direct button in highlights panel
-    ${btn}=    Set Variable    xpath=//runtime_platform_actions-actions-ribbon//button[normalize-space(.)='${action_label}'] | //runtime_platform_actions-action-renderer//a[@title='${action_label}'] | //li[contains(@class,'oneActionsRibbon')]//a[@title='${action_label}']
-    ${found}=    Run Keyword And Return Status    Wait Until Element Is Visible    ${btn}    timeout=10s
-    IF    ${found}
-        Scroll Element Into View    ${btn}
-        Click Element    ${btn}
-        Sleep    2s    reason=Allow action modal/flow to open
-        RETURN
+    ${where}=    Run Keyword And Ignore Error    Click Record Action    ${action_label}
+    IF    "${where}[0]" == "FAIL"
+        Run Keyword And Ignore Error    Capture Step Screenshot    action_not_found_${action_label}
+        Fail    msg=${where}[1]
     END
-    # Try overflow menu
-    ${more_btn}=    Set Variable    xpath=//runtime_platform_actions-actions-ribbon//button[contains(@class,'slds-button_icon-border') or @title='More Actions' or contains(normalize-space(.),'more actions')] | //lightning-button-menu[contains(@class,'action')]//button
-    ${more_found}=    Run Keyword And Return Status    Wait Until Element Is Visible    ${more_btn}    timeout=5s
-    IF    ${more_found}
-        Click Element    ${more_btn}
-        Sleep    1s    reason=Allow dropdown to render
-        ${menu_item}=    Set Variable    xpath=//lightning-menu-item[contains(@data-target-selection-name,'${action_label}') or .//span[normalize-space(.)='${action_label}']] | //a[@title='${action_label}']
-        Wait Until Element Is Visible    ${menu_item}    timeout=10s
-        Click Element    ${menu_item}
-        Sleep    2s    reason=Allow action modal/flow to open
-        RETURN
-    END
-    # Fallback: shadow DOM JS traversal for LWC action buttons
-    ${js_result}=    Execute JavaScript
-    ...    return (function(label){
-    ...        function findAll(root, tag) {
-    ...            var found = [];
-    ...            var all = root.querySelectorAll('*');
-    ...            for (var i = 0; i < all.length; i++) {
-    ...                if (all[i].tagName === tag) found.push(all[i]);
-    ...                if (all[i].shadowRoot) found = found.concat(findAll(all[i].shadowRoot, tag));
-    ...            }
-    ...            return found;
-    ...        }
-    ...        /* Try to find and click the overflow menu button via shadow DOM first */
-    ...        var ribbon = document.querySelector('runtime_platform_actions-actions-ribbon');
-    ...        if (ribbon) {
-    ...            var ribbonRoot = ribbon.shadowRoot || ribbon;
-    ...            var btns = findAll(ribbonRoot, 'BUTTON');
-    ...            /* First try direct action button */
-    ...            for (var i = 0; i < btns.length; i++) {
-    ...                if (btns[i].textContent.trim() === label) { btns[i].click(); return 'clicked_direct'; }
-    ...            }
-    ...            /* Try overflow/more actions menu button */
-    ...            for (var i = 0; i < btns.length; i++) {
-    ...                if (btns[i].title === 'More Actions' || btns[i].getAttribute('aria-label') === 'More Actions') {
-    ...                    btns[i].click(); return 'opened_overflow';
-    ...                }
-    ...            }
-    ...        }
-    ...        /* Broad search: find any visible button matching label text or name across entire DOM */
-    ...        var allBtns = findAll(document, 'BUTTON');
-    ...        for (var i = 0; i < allBtns.length; i++) {
-    ...            if (allBtns[i].offsetParent === null) continue;
-    ...            var txt = allBtns[i].textContent.trim();
-    ...            var nm = allBtns[i].getAttribute('name') || '';
-    ...            if (txt === label || nm === label + 'Order' || nm === label) {
-    ...                allBtns[i].click(); return 'clicked_broad';
-    ...            }
-    ...        }
-    ...        return 'not_found';
-    ...    })(arguments[0])
-    ...    ARGUMENTS    ${action_label}
-    Log    Highlights Panel JS result: ${js_result}
-    IF    "${js_result}" == "clicked_direct" or "${js_result}" == "clicked_broad"
-        Sleep    2s    reason=Allow action modal/flow to open
-        RETURN
-    END
-    IF    "${js_result}" == "opened_overflow"
-        Sleep    1s    reason=Allow dropdown to render
-        ${menu_item}=    Set Variable    xpath=//lightning-menu-item[contains(@data-target-selection-name,'${action_label}') or .//span[normalize-space(.)='${action_label}']] | //a[@title='${action_label}']
-        ${menu_found}=    Run Keyword And Return Status    Wait Until Element Is Visible    ${menu_item}    timeout=10s
-        IF    ${menu_found}
-            Click Element    ${menu_item}
-            Sleep    2s    reason=Allow action modal/flow to open
-            RETURN
-        END
-    END
-    Capture Step Screenshot    action_not_found_${action_label}
-    Fail    msg=Action button "${action_label}" not found in highlights panel or overflow menu.
+    Log    Clicked "${action_label}" (${where}[1]).
 
 Wait For Modal
     [Documentation]    Waits for a Lightning modal dialog to appear.
@@ -438,6 +362,11 @@ Advance Through Flow Screens
     ...    no more flow buttons are found. Handles flows with 1 or more screens.
     ...    Fails if the flow/modal is still open after max_screens iterations to
     ...    surface stuck or unexpectedly deep flows rather than silently continuing.
+    ...
+    ...    ⚠ The broad search looks only inside the open flow/modal, never the whole page. Live
+    ...    2026-10-13: when the Create Order picker's radio hadn't registered, Finish couldn't
+    ...    advance, and a page-wide search for "Create Order" found the RECORD PAGE's Create
+    ...    Order button behind the modal, relaunching the flow ten times until max_screens.
     [Arguments]    ${max_screens}=${10}
     FOR    ${i}    IN RANGE    ${max_screens}
         Capture Step Screenshot    flow_screen_${i}
@@ -481,8 +410,23 @@ Advance Through Flow Screens
         ...                }
         ...            }
         ...        }
-        ...        /* 3. Broad search — all buttons including shadow DOM */
-        ...        var allBtns = findAllButtons(document);
+        ...        /* 3. Broad search, scoped to the open flow/modal (shadow DOM included) */
+        ...        function deepAll(root, sel, out, depth) {
+        ...            if (depth > 30) return out;
+        ...            var els = root.querySelectorAll(sel);
+        ...            for (var i = 0; i < els.length; i++) { out.push(els[i]); }
+        ...            var all = root.querySelectorAll('*');
+        ...            for (var j = 0; j < all.length; j++) {
+        ...                if (all[j].shadowRoot) { deepAll(all[j].shadowRoot, sel, out, depth + 1); }
+        ...            }
+        ...            return out;
+        ...        }
+        ...        var containers = deepAll(document, 'flowruntime-flow, section.slds-modal, div.modal-container', [], 0);
+        ...        var allBtns = [];
+        ...        for (var c = 0; c < containers.length; c++) {
+        ...            allBtns = allBtns.concat(findAllButtons(containers[c]));
+        ...            if (containers[c].shadowRoot) { allBtns = allBtns.concat(findAllButtons(containers[c].shadowRoot)); }
+        ...        }
         ...        for (var i = 0; i < allBtns.length; i++) {
         ...            if (allBtns[i].offsetParent === null) continue;
         ...            var txt = allBtns[i].textContent.trim();
@@ -520,15 +464,36 @@ Select Order Creation Method
     ...    order-creation-method-picker and clicks Next/Finish.
     ...    The picker uses radio inputs inside runtime_rca-order-creation-method-picker
     ...    which is nested in shadow DOM.
-    Wait Until Keyword Succeeds    15s    3s    _Select Single Order Radio Via JS
-    Sleep    2s    reason=Allow selection to register
+    ...    ⚠ A click is not a selection. Live 2026-10-13: the radio click returned success while the
+    ...    tile stayed unselected, so Finish couldn't advance. The radio must read back `checked`
+    ...    (falling back to its label), or the step fails and retries.
+    _Select Radio And Settle    CreateSingleOrder    picker_id=single-order
+    ...    screenshot=order_method_not_found    timeout=15s
     # Click Finish to advance past the picker screen
     Save Modal    Finish
 
-_Select Single Order Radio Via JS
-    [Documentation]    Internal keyword — finds and clicks the Create Single Order radio via JS.
+_Select Radio And Settle
+    [Documentation]    Internal keyword — selects the radio whose value is ${value} (see
+    ...    ``_Select Radio By Value Via JS``), waits for the selection to register, then selects
+    ...    it again: an LWC picker can re-render the radio unchecked after the click, and the
+    ...    read-back is synchronous. The second pass returns early when it is still checked.
+    [Arguments]    ${value}    ${picker_id}=${EMPTY}    ${screenshot}=radio_not_selected    ${timeout}=30s
+    Wait Until Keyword Succeeds    ${timeout}    3s    _Select Radio By Value Via JS
+    ...    ${value}    ${picker_id}    ${screenshot}
+    Sleep    2s    reason=Allow selection to register
+    Wait Until Keyword Succeeds    ${timeout}    3s    _Select Radio By Value Via JS
+    ...    ${value}    ${picker_id}    ${screenshot}
+
+_Select Radio By Value Via JS
+    [Documentation]    Internal keyword — selects the radio input whose value is ${value}, searching
+    ...    through shadow roots and slotted content, and succeeds only when the radio reads back
+    ...    `checked`, falling back to its label (otherwise returns `not_checked`, which retries).
+    ...    Returns early, without clicking, when it is already checked. A screen flow's radio
+    ...    value is the choice's API name. ${picker_id}, when given, is the ``data-id`` of a
+    ...    visual-picker div to fall back on when no such input is found.
+    [Arguments]    ${value}    ${picker_id}=${EMPTY}    ${screenshot}=radio_not_selected
     ${result}=    Execute JavaScript
-    ...    return (function(){
+    ...    return (function(value, pickerId){
     ...        function deepQueryAll(root, selector) {
     ...            var found = [];
     ...            var els = root.querySelectorAll(selector);
@@ -547,26 +512,35 @@ _Select Single Order Radio Via JS
     ...            }
     ...            return found;
     ...        }
-    ...        /* Find radio with value="CreateSingleOrder" */
-    ...        var radios = deepQueryAll(document, 'input[value="CreateSingleOrder"]');
+    ...        /* Find the radio with this value; only a radio left CHECKED counts */
+    ...        var radios = deepQueryAll(document, 'input[type="radio"]');
     ...        for (var i = 0; i < radios.length; i++) {
+    ...            if (radios[i].value !== value) continue;
+    ...            if (radios[i].checked) { return 'selected'; }
     ...            radios[i].click();
-    ...            return 'selected';
+    ...            if (radios[i].checked) { return 'selected'; }
+    ...            var root = radios[i].getRootNode();
+    ...            var lbl = radios[i].id && root.querySelector ? root.querySelector('label[for="' + radios[i].id + '"]') : null;
+    ...            if (lbl) { lbl.click(); if (radios[i].checked) { return 'selected_by_label'; } }
+    ...            return 'not_checked';
     ...        }
-    ...        /* Fallback: find the visual picker div with data-id="single-order" */
-    ...        var pickers = deepQueryAll(document, 'div[data-id="single-order"]');
+    ...        /* Fallback: find the visual picker div with this data-id */
+    ...        var pickers = pickerId ? deepQueryAll(document, 'div[data-id="' + pickerId + '"]') : [];
     ...        for (var i = 0; i < pickers.length; i++) {
     ...            var radio = pickers[i].querySelector('input[type="radio"]');
-    ...            if (radio) { radio.click(); return 'selected_by_picker'; }
+    ...            if (!radio) continue;
+    ...            if (!radio.checked) { radio.click(); }
     ...            var label = pickers[i].querySelector('label');
-    ...            if (label) { label.click(); return 'selected_by_label'; }
+    ...            if (!radio.checked && label) { label.click(); }
+    ...            return radio.checked ? 'selected_by_picker' : 'not_checked';
     ...        }
     ...        return 'not_found';
-    ...    })()
-    Log    Select Order Creation Method JS result: ${result}
-    IF    "${result}" == "not_found"
-        Capture Step Screenshot    order_method_not_found
-        Fail    msg=Create Single Order radio not found (will retry).
+    ...    })(arguments[0], arguments[1])
+    ...    ARGUMENTS    ${value}    ${picker_id}
+    Log    Radio "${value}" JS result: ${result}
+    IF    "${result}" == "not_found" or "${result}" == "not_checked"
+        Capture Step Screenshot    ${screenshot}
+        Fail    msg=Radio "${value}" not selected (${result}) (will retry).
     END
 
 # ── Browse Catalogs ────────────────────────────────────────────────
@@ -944,63 +918,67 @@ Add Product By Name
     Sleep    3s    reason=Allow product to be added
 
 _Click Add Button For Product
-    [Documentation]    Internal keyword — finds the product row and clicks its Add button via JS.
+    [Documentation]    Internal keyword — finds the product's row and clicks the Add button in that
+    ...    same row via JS.
+    ...
+    ...    ⚠ The row is NOT reachable with a plain `document.querySelectorAll`. Live DOM
+    ...    2026-10-13: `runtime_industries_cpq-product-row` sits eight shadow roots deep (flow
+    ...    runtime → `runtime_revenue_products-prd-lst-container` →
+    ...    `runtime_industries_cpq-product-list-page` → `runtime_industries_cpq-product-data-table`
+    ...    → a table cell), and the product title (`title="<name>"`) and its Add button
+    ...    (`name="Add"`, `title="Add"`) both live inside that row's shadow tree. The search
+    ...    descends every shadow root to find the rows, then matches title and button within one row.
+    ...    ⚠ There is deliberately no "first Add button on the page" fallback. The previous version
+    ...    used one, and since its row lookup never matched, every run clicked whichever Add
+    ...    rendered first, product-agnostic. A row that isn't found now fails and is retried.
     [Arguments]    ${product_name}
     ${result}=    Execute JavaScript
     ...    return (function(name){
-    ...        function findAllButtons(root) {
-    ...            var btns = [];
+    ...        function deepAll(root, sel, out, depth) {
+    ...            if (depth > 30) return out;
+    ...            var els = root.querySelectorAll(sel);
+    ...            for (var i = 0; i < els.length; i++) { out.push(els[i]); }
     ...            var all = root.querySelectorAll('*');
-    ...            for (var i = 0; i < all.length; i++) {
-    ...                if (all[i].tagName === 'BUTTON') btns.push(all[i]);
-    ...                if (all[i].shadowRoot) btns = btns.concat(findAllButtons(all[i].shadowRoot));
+    ...            for (var j = 0; j < all.length; j++) {
+    ...                if (all[j].shadowRoot) { deepAll(all[j].shadowRoot, sel, out, depth + 1); }
     ...            }
-    ...            return btns;
+    ...            return out;
     ...        }
-    ...        /* Find product rows */
-    ...        var rows = document.querySelectorAll('runtime_industries_cpq-product-row');
+    ...        function isTitle(el) {
+    ...            if (el.getAttribute('title') === name) return true;
+    ...            return el.childElementCount === 0 && (el.textContent || '').trim() === name;
+    ...        }
+    ...        var rows = deepAll(document, 'runtime_industries_cpq-product-row', [], 0);
+    ...        if (rows.length === 0) { return 'no_product_rows'; }
     ...        for (var i = 0; i < rows.length; i++) {
     ...            var root = rows[i].shadowRoot || rows[i];
-    ...            var titleEl = root.querySelector('div[title="' + name + '"]');
-    ...            if (!titleEl) {
-    ...                /* fallback: check text content */
-    ...                var divs = root.querySelectorAll('div.heading-style, div[data-id]');
-    ...                for (var d = 0; d < divs.length; d++) {
-    ...                    if (divs[d].textContent.trim() === name) { titleEl = divs[d]; break; }
+    ...            var inRow = deepAll(root, '*', [], 0);
+    ...            var titled = false;
+    ...            for (var t = 0; t < inRow.length; t++) { if (isTitle(inRow[t])) { titled = true; break; } }
+    ...            if (!titled) continue;
+    ...            var btns = deepAll(root, 'button', [], 0);
+    ...            for (var b = 0; b < btns.length; b++) {
+    ...                if (btns[b].getAttribute('name') === 'Add' || btns[b].getAttribute('title') === 'Add' ||
+    ...                    (btns[b].textContent || '').trim() === 'Add') {
+    ...                    if (btns[b].disabled || btns[b].getAttribute('aria-disabled') === 'true') { return 'add_button_disabled'; }
+    ...                    btns[b].click();
+    ...                    return 'added:' + name;
     ...                }
     ...            }
-    ...            if (titleEl) {
-    ...                var btns = findAllButtons(root);
-    ...                for (var b = 0; b < btns.length; b++) {
-    ...                    if (btns[b].getAttribute('name') === 'Add' ||
-    ...                        btns[b].textContent.trim() === 'Add') {
-    ...                        btns[b].click();
-    ...                        return 'added:' + name;
-    ...                    }
-    ...                }
-    ...                return 'add_button_not_found';
-    ...            }
+    ...            return 'add_button_not_found';
     ...        }
-    ...        /* Fallback: search all visible Add buttons near product name text */
-    ...        var allBtns = findAllButtons(document);
-    ...        for (var i = 0; i < allBtns.length; i++) {
-    ...            if ((allBtns[i].getAttribute('name') === 'Add' || allBtns[i].textContent.trim() === 'Add')
-    ...                && allBtns[i].getAttribute('title') === 'Add') {
-    ...                allBtns[i].click();
-    ...                return 'added_fallback';
-    ...            }
-    ...        }
-    ...        return 'not_found';
+    ...        return 'product_row_not_found:' + rows.length + '_rows';
     ...    })(arguments[0])
     ...    ARGUMENTS    ${product_name}
     Log    Add Product JS result: ${result}
-    IF    "${result}" == "not_found" or "${result}" == "add_button_not_found"
+    IF    not $result.startswith("added:")
         Capture Step Screenshot    add_product_not_found
-        Fail    msg=Product "${product_name}" or its Add button not found (will retry).
+        Fail    msg=Product "${product_name}" row or its Add button not ready (${result}) (will retry).
     END
 
 Click Save Quote In Catalog
-    [Documentation]    Clicks the "Save Quote" button in the Browse Catalogs modal if present.
+    [Documentation]    Saves the Browse Catalogs selection, then confirms ${product_name} is a saved
+    ...    line on ${quote_id} before moving on. Clicks the "Save Quote" button if present.
     ...    Waits for the button to become enabled before clicking. The button has
     ...    data-id="objectActionButton" and title="Save Quote".
     ...
@@ -1010,6 +988,19 @@ Click Save Quote In Catalog
     ...    (NOT the enablement wait below) before falling back to auto-save/Close — a button
     ...    that is present but slow to enable must still get the full enablement wait, not be
     ...    mistaken for an absent one and have its modal closed unsaved.
+    ...
+    ...    ⚠ "Auto-saves" is not immediate. Live 2026-10-13: the modal showed the product added
+    ...    ("View Quote Lines (1)", green check on the card) while the Quote Summary behind it was
+    ...    still USD 0.00, and closing ~5s after the click left the Quote with ZERO lines. The
+    ...    failure then surfaced a minute later as `line_not_found` in Configure Bundle Line. So on
+    ...    the auto-save path the modal stays open until the API shows the line saved, and on the
+    ...    Save Quote path the line is checked the same way after the save.
+    [Arguments]    ${quote_id}    ${product_name}
+    SalesforceAPI.Validate Salesforce Id    ${quote_id}
+    ${product_id}=    SalesforceAPI.Find Product By Name    ${product_name}
+    SalesforceAPI.Validate Salesforce Id    ${product_id}
+    ${line_soql}=    Set Variable
+    ...    SELECT Id FROM QuoteLineItem WHERE QuoteId = '${quote_id}' AND Product2Id = '${product_id}' LIMIT 1
     ${present}=    Set Variable    no
     FOR    ${i}    IN RANGE    5
         ${present}=    _Save Quote Button Present
@@ -1019,10 +1010,24 @@ Click Save Quote In Catalog
     IF    "${present}" == "yes"
         Wait Until Keyword Succeeds    30s    2s    _Click Save Quote Via JS
         Sleep    5s    reason=Allow quote to save and modal to close
+        _Wait For Saved Quote Line    ${line_soql}    ${quote_id}    ${product_name}
     ELSE
-        Log    Save Quote button not present — Browse Catalogs auto-saves; closing modal instead.
+        Log    Save Quote button not present — Browse Catalogs auto-saves; waiting for the line to save before closing.
+        _Wait For Saved Quote Line    ${line_soql}    ${quote_id}    ${product_name}
         Wait Until Keyword Succeeds    30s    3s    _Click Close Browse Catalogs Modal
-        Sleep    3s    reason=Allow modal to close and quote to reflect the addition
+        Sleep    3s    reason=Allow modal to close and the quote page to refresh
+    END
+
+_Wait For Saved Quote Line
+    [Documentation]    Internal keyword — polls the API for the saved quote line, failing with a
+    ...    screenshot and a message that names the quote and product. (For a QUOTE_ID passed into
+    ...    order_from_quote.robot that already carries the product, this passes at once.)
+    [Arguments]    ${line_soql}    ${quote_id}    ${product_name}
+    ${saved}=    Run Keyword And Return Status
+    ...    Wait For Related Record Via API    ${line_soql}    timeout=60s    interval=3s
+    IF    not ${saved}
+        Capture Step Screenshot    quote_line_not_saved
+        Fail    msg=Browse Catalogs showed "${product_name}" added, but no saved quote line appeared on ${quote_id} within 60s.
     END
 
 _Save Quote Button Present
@@ -1133,7 +1138,45 @@ Configure Bundle Line
     ...    modal tabs and the modal footer each miss on their first attempt and succeed on a
     ...    later one. Screenshots from those attempts are suffixed `_retry` — seeing
     ...    `configurator_tab_retry.png` in a results folder does NOT mean the run failed.
+    ...
+    ...    ⚠ The whole configurator pass is retried once from a fresh page. Live 2026-10-13,
+    ...    intermittently: the configurator opened on "Something went wrong while hydrating the
+    ...    context. We couldn't process your request. Try again." and rendered no tabs. Selecting
+    ...    the option is idempotent (``already_selected``), so a second pass after a commit that
+    ...    did land is harmless. The hydration error came right after a failed pricing call and
+    ...    recurred on an immediate retry, so the retry first clears the quote
+    ...    (``_Clear Quote Calculation``).
+    ...    ⚠ A pass only counts once the API shows ${option_name}'s quote line. CalculationStatus
+    ...    alone can't tell: right after "Save & Exit" it still reads the previous settled status.
+    ...    The line proves the save landed, not that repricing has started; the fixed sleep before
+    ...    the pricing wait, and the time until Create Order, are what let repricing begin. That
+    ...    guard is timing-based: a reprice that starts much later would still be missed.
+    ...    Before the retry pass the API is checked again: a line that saved late means the first
+    ...    commit landed, and a second pass on an unchanged configuration could find "Save & Exit"
+    ...    disabled.
+    ...    Live 2026-10-13: Save & Exit hadn't saved the option, the order was created without it,
+    ...    and the renewal Opportunity came out one line short, so the renewal check timed out
+    ...    3 minutes later with nothing pointing at the configurator.
     [Arguments]    ${quote_id}    ${line_name}    ${option_name}    ${tab_label}=${EMPTY}
+    ${configured}    ${reason}=    Run Keyword And Ignore Error
+    ...    _Configure Bundle Line Once    ${quote_id}    ${line_name}    ${option_name}    ${tab_label}
+    IF    "${configured}" == "FAIL"
+        Capture Step Screenshot    configurator_failed_retrying
+        Log    Configuring "${line_name}" on ${quote_id} failed (${reason}); retrying once from a fresh page.    WARN
+        _Clear Quote Calculation    ${quote_id}
+        ${saved_late}=    _Quote Has Product Line    ${quote_id}    ${option_name}
+        IF    not ${saved_late}
+            _Configure Bundle Line Once    ${quote_id}    ${line_name}    ${option_name}    ${tab_label}
+        END
+    END
+    Sleep    8s    reason=Allow the configuration to commit and repricing to start
+    Wait For Quote Calculation    ${quote_id}    require_priced=${True}
+    Capture Step Screenshot    configurator_saved
+
+_Configure Bundle Line Once
+    [Documentation]    Internal keyword — one configurator pass for Configure Bundle Line: open the
+    ...    line's configurator, pick the tab and option, and commit with "Save & Exit".
+    [Arguments]    ${quote_id}    ${line_name}    ${option_name}    ${tab_label}
     Navigate To Quote    ${quote_id}
     Sleep    3s    reason=Let the ag-Grid line-items grid finish rendering before we inspect it
     Capture Step Screenshot    before_line_action_open
@@ -1147,8 +1190,14 @@ Configure Bundle Line
     Wait Until Keyword Succeeds    60s    3s    _Select Configurator Option    ${option_name}
     Capture Step Screenshot    configurator_option_selected
     Wait Until Keyword Succeeds    30s    3s    _Commit Configurator
-    Sleep    8s    reason=Allow the configuration to commit and the quote to reprice
-    Capture Step Screenshot    configurator_saved
+    Wait Until Keyword Succeeds    60s    3s    _Quote Should Have Product Line    ${quote_id}    ${option_name}
+
+_Quote Should Have Product Line
+    [Documentation]    Internal keyword — fails (for retry) until ${quote_id} has a line for ${product_name}.
+    [Arguments]    ${quote_id}    ${product_name}
+    ${found}=    _Quote Has Product Line    ${quote_id}    ${product_name}
+    Should Be True    ${found}
+    ...    msg=No saved "${product_name}" line on ${quote_id} yet (will retry).
 
 _Open Line Action Menu
     [Documentation]    Internal keyword — opens the row-level actions dropdown for a quote line.
@@ -1180,6 +1229,14 @@ _Open Line Action Menu
     ...    an icon) whose own vertical center is within 15px of it — this finds the trigger
     ...    regardless of which ag-Grid section container (pinned-left vs center) it actually
     ...    renders in.
+    ...    ⚠ Skip candidates whose computed `visibility` is `hidden` (checked after the hover).
+    ...    The line table keeps a hidden side panel (`div.splitscreen-right.slds-hidden`) whose
+    ...    header close button sits at the viewport's right edge (~x=1934) with a real bounding
+    ...    rect. When the page scroll puts the row's center within 15px of that button, it is the
+    ...    rightmost candidate and Selenium refuses the click with ElementNotInteractable, on
+    ...    every retry. Live 2026-11-29, todo 547: Quote To Order failed this way 3 of 3 times
+    ...    while the contract test passed on the same bundle; whether the two overlap depends on
+    ...    where the scroll leaves the row.
     ...    ⚠ A raw JS `.click()` on the found element is NOT equivalent to a real click — it does
     ...    not check visibility (so it "succeeds" against a still-hidden button) and dispatches an
     ...    untrusted event that some LWC/Aura components reject, surfacing as an empty dropdown +
@@ -1271,6 +1328,7 @@ _Open Line Action Menu
     ...            var r = el.getBoundingClientRect();
     ...            var n = (el.getAttribute('icon-name') || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.title || '');
     ...            if (n.indexOf('lock') !== -1) { return false; }
+    ...            if (getComputedStyle(el).visibility === 'hidden') { return false; }
     ...            return r.left > (window.innerWidth * 0.6);
     ...        });
     ...        var byRight = candidates.slice().sort(function(x, y){
@@ -1562,6 +1620,31 @@ Create Quote From Opportunity
 Add Products Via Browse Catalogs
     [Documentation]    Opens Browse Catalogs on a Quote, selects a catalog, searches for a product,
     ...    adds it, and saves the quote. Handles the Choose Price Book modal if it appears.
+    ...
+    ...    ⚠ One retry, from a fresh page. Live 2026-10-13, intermittently: the catalog listed no
+    ...    products ("Something went wrong when calculating product prices"), or an Add click
+    ...    that reported success saved nothing (the card stayed at "View Quote Lines (0)",
+    ...    USD 0). The quote is then left SaveFailedOrIncomplete, and a second add onto it fails
+    ...    the same way, so the retry first clears it (``_Clear Quote Calculation``), then checks
+    ...    the API so a line that saved late isn't added twice, and only then reopens the catalog.
+    [Arguments]    ${quote_id}    ${catalog_name}    ${product_name}
+    Wait For Quote Calculation    ${quote_id}
+    ${added}    ${reason}=    Run Keyword And Ignore Error
+    ...    _Add Product Via Browse Catalogs Once    ${quote_id}    ${catalog_name}    ${product_name}
+    IF    "${added}" == "FAIL"
+        Log    Browse Catalogs didn't save "${product_name}" on ${quote_id} (${reason}); retrying once from a fresh page.    WARN
+        _Clear Quote Calculation    ${quote_id}
+        ${saved_late}=    _Quote Has Product Line    ${quote_id}    ${product_name}
+        IF    not ${saved_late}
+            _Add Product Via Browse Catalogs Once    ${quote_id}    ${catalog_name}    ${product_name}
+        END
+    END
+    Capture Step Screenshot    products_added
+    Sleep    5s    reason=Allow pricing to process
+
+_Add Product Via Browse Catalogs Once
+    [Documentation]    Internal keyword — one pass of Add Products Via Browse Catalogs: open the
+    ...    catalog, search, add, save, and wait for the saved line.
     [Arguments]    ${quote_id}    ${catalog_name}    ${product_name}
     Navigate To Quote    ${quote_id}
     Click Browse Catalogs
@@ -1569,14 +1652,59 @@ Add Products Via Browse Catalogs
     Search Product In Catalog    ${product_name}
     Add Product By Name    ${product_name}
     Sleep    2s    reason=Allow product addition to register
-    Click Save Quote In Catalog
-    Capture Step Screenshot    products_added
-    Sleep    5s    reason=Allow pricing to process
+    Click Save Quote In Catalog    ${quote_id}    ${product_name}
+
+_Quote Has Product Line
+    [Documentation]    Internal keyword — True if ${quote_id} has a line for ${product_name}.
+    [Arguments]    ${quote_id}    ${product_name}
+    SalesforceAPI.Validate Salesforce Id    ${quote_id}
+    ${product_id}=    SalesforceAPI.Find Product By Name    ${product_name}
+    SalesforceAPI.Validate Salesforce Id    ${product_id}
+    ${rows}=    SalesforceAPI.Query Records
+    ...    SELECT Id FROM QuoteLineItem WHERE QuoteId = '${quote_id}' AND Product2Id = '${product_id}' LIMIT 1
+    ${found}=    Evaluate    len($rows) > 0
+    RETURN    ${found}
 
 Create Order From Quote
     [Documentation]    Creates a single Order from a Quote via the Create Order flow.
     ...    Selects "Create Single Order" and advances through the flow.
     ...    Returns the new Order Id found via API.
+    ...
+    ...    ⚠ Retried once when no Order appears. Live 2026-10-13 on 264.8.101, intermittently:
+    ...    createOrdersFromQuote gacked ("An error occurred... error ID: 343818103-482580",
+    ...    IndexOutOfBoundsException in AdvancedQuoteToOrderHeaderCreationUtil) and created nothing.
+    ...    The single-order method creates the order synchronously inside the flow, so 45s with no
+    ...    Order on the quote means the attempt failed; only then is the flow run again.
+    [Arguments]    ${quote_id}
+    SalesforceAPI.Validate Salesforce Id    ${quote_id}
+    Wait For Quote Calculation    ${quote_id}    require_priced=${True}
+    # An Order already on the quote (a QUOTE_ID reused from an earlier run) must not count as
+    # this attempt's, or a failed attempt would go unnoticed and the old Order be returned.
+    ${earlier}=    SalesforceAPI.Query Records
+    ...    SELECT CreatedDate FROM Order WHERE QuoteId = '${quote_id}' ORDER BY CreatedDate DESC LIMIT 1
+    ${newer_than}=    Set Variable    ${EMPTY}
+    IF    $earlier
+        ${since}=    Evaluate    $earlier[0]['CreatedDate'][:19] + 'Z'
+        Should Match Regexp    ${since}    ^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$
+        ...    msg=Quote ${quote_id}'s earlier Order has no usable CreatedDate: ${earlier}
+        ${newer_than}=    Set Variable    ${SPACE}AND CreatedDate > ${since}
+    END
+    ${order_soql}=    Set Variable
+    ...    SELECT Id FROM Order WHERE QuoteId = '${quote_id}'${newer_than} ORDER BY CreatedDate DESC LIMIT 1
+    ${flow}    ${reason}=    Run Keyword And Ignore Error    _Run Create Order Flow    ${quote_id}
+    ${created}=    Run Keyword And Return Status
+    ...    Wait For Related Record Via API    ${order_soql}    timeout=45s    interval=3s
+    IF    not ${created}
+        Capture Step Screenshot    create_order_failed_retrying
+        Log    Create Order on ${quote_id} produced no Order (flow: ${flow} ${reason}); retrying once.    WARN
+        _Run Create Order Flow    ${quote_id}
+    END
+    ${order_id}=    Wait For Related Record Via API    ${order_soql}
+    Log    Created Order: ${order_id}
+    RETURN    ${order_id}
+
+_Run Create Order Flow
+    [Documentation]    Internal keyword — runs the Quote's Create Order flow with "Create Single Order".
     [Arguments]    ${quote_id}
     Navigate To Quote    ${quote_id}
     Click Highlights Panel Action    Create Order
@@ -1584,11 +1712,6 @@ Create Order From Quote
     Select Order Creation Method
     Advance Through Flow Screens
     Dismiss Toast If Present
-    SalesforceAPI.Validate Salesforce Id    ${quote_id}
-    ${order_id}=    Wait For Related Record Via API
-    ...    SELECT Id FROM Order WHERE QuoteId = '${quote_id}' ORDER BY CreatedDate DESC LIMIT 1
-    Log    Created Order: ${order_id}
-    RETURN    ${order_id}
 
 Activate Order
     [Documentation]    Navigates to an Order, clicks Activate, confirms the dialog,
@@ -1640,12 +1763,8 @@ _Click Modal Footer Button
 Get Record Id From Url
     [Documentation]    Extracts a Salesforce record Id from the current page URL.
     ...    Returns the 18-character Id from a URL like /lightning/r/SObject/001.../view.
-    ${url}=    Get Location
-    ${id}=    Evaluate    __import__('re').search(r'/([a-zA-Z0-9]{15,18})/view', $url).group(1) if __import__('re').search(r'/([a-zA-Z0-9]{15,18})/view', $url) else ''
-    IF    "${id}" == ""
-        # Try alternate URL patterns (e.g. after flow completion)
-        ${id}=    Evaluate    __import__('re').search(r'/([a-zA-Z0-9]{15,18})(?:\\?|$|#)', $url).group(1) if __import__('re').search(r'/([a-zA-Z0-9]{15,18})(?:\\?|$|#)', $url) else ''
-    END
+    ...    The URL is read inside SessionUrlGuard with logging off (it can be a frontdoor URL mid-login).
+    ${id}=    Get Record Id From Current Url
     RETURN    ${id}
 
 Wait For Record Page And Get Id
@@ -1658,8 +1777,7 @@ Wait For Record Page And Get Id
 
 _Page Url Should Contain Record
     [Arguments]    ${sobject}
-    ${url}=    Get Location
-    Should Match Regexp    ${url}    /lightning/r/${sobject}/[a-zA-Z0-9]{15,18}
+    Current Url Should Be Record Page    ${sobject}
 
 # ── Async Wait Keywords ─────────────────────────────────────────────
 
@@ -1670,6 +1788,110 @@ Wait For Field Value Via API
     Wait Until Keyword Succeeds    ${timeout}    ${interval}
     ...    SalesforceAPI.Verify Field Value Via API    ${sobject}    ${record_id}    ${field_name}    ${expected_value}
 
+Wait For Quote Calculation
+    [Documentation]    Waits until ${quote_id}'s CalculationStatus has settled, failing at once on a
+    ...    failed status. With ``require_priced``, settled means a @{QUOTE_CALC_PRICED} value,
+    ...    which is what Create Order and Create Contract need.
+    ...
+    ...    ⚠ RLM_CreateOrdersFromQuote no longer gates on this (#353 removed the gate, whose
+    ...    `Completed` value is no longer on the picklist), so a test that starts Create Order while
+    ...    the quote is still pricing gets "We couldn't create an order for this quote because the
+    ...    calculation status of the quote is invalid". The flow then never closes (it looks stuck)
+    ...    and no order, assets or renewal follow. Live 2026-10-13, from the flow error emails. Fixed
+    ...    sleeps after configuring the bundle aren't enough when pricing runs long.
+    ...
+    ...    ⚠ The platform intermittently leaves a quote failed for no reason in the test's control
+    ...    (SaveFailedOrIncomplete after a configurator save, TaxCalculationFailed after a catalog
+    ...    add; PricingApiExecution rows show Failure with no detail). Live 2026-10-13 on a fresh
+    ...    264 build: in about a third of runs, with or without the approval-flags overlay. A fresh
+    ...    reprice clears it, so a failed status gets ONE reprice (Place Sales Transaction,
+    ...    pricingPref Force) and a second wait. It's logged as a WARN so the rate stays visible;
+    ...    a second failure fails the test.
+    ...    With ``require_priced``, CompletedWithoutPricing counts as failed too: the next step
+    ...    needs prices.
+    ...
+    ...    The recovery reprice is synchronous: Place Sales Transaction returned with the quote
+    ...    already repriced in every one of ~500 probe calls (2026-10-13), so the status read right
+    ...    after it is the new one. ``reprice=${False}`` turns the recovery off, for callers that
+    ...    just repriced.
+    ...
+    ...    ``require_valid`` also waits for Quote.ValidationResult to be empty. Create Contract From
+    ...    Quote re-modifies the quote and its lines and leaves ValidationResult at
+    ...    TransactionIncomplete while CalculationStatus stays CompletedWithPricing, and Create
+    ...    Order then refuses the quote ("the prices aren't updated"). A Force reprice clears it.
+    ...    [Measured: 2026-11-28, 264, scratch org built from main]
+    [Arguments]    ${quote_id}    ${require_priced}=${False}    ${timeout}=180s    ${reprice}=${True}    ${require_valid}=${False}
+    SalesforceAPI.Validate Salesforce Id    ${quote_id}
+    ${status}=    Wait Until Keyword Succeeds    ${timeout}    5s
+    ...    _Quote Calculation Settled    ${quote_id}    ${require_priced}    ${require_valid}
+    ${failed}=    _Is Failed Calculation Status    ${status}    ${require_priced}
+    IF    ${failed} and ${reprice}
+        Log    Quote ${quote_id} calculation ended ${status}; repricing once.    WARN
+        Capture Step Screenshot    quote_calculation_failed_repricing
+        SalesforceAPI.Reprice Quote Via API    ${quote_id}
+        ${status}=    Wait Until Keyword Succeeds    ${timeout}    5s
+        ...    _Quote Calculation Settled    ${quote_id}    ${require_priced}    ${require_valid}
+        ${failed}=    _Is Failed Calculation Status    ${status}    ${require_priced}
+    END
+    IF    ${failed}
+        Capture Step Screenshot    quote_calculation_failed
+        Fail    msg=Quote ${quote_id} calculation failed, also after a reprice: CalculationStatus=${status}.
+    END
+    RETURN    ${status}
+
+_Quote Calculation Settled
+    [Documentation]    Internal keyword — returns CalculationStatus once it's settled (or failed), and
+    ...    fails, so the caller retries, while it's queued or in progress. Under ``require_priced``
+    ...    a settled but unpriced status is returned as failed (CompletedWithoutPricing) or
+    ...    retried (NotStarted, ImportQLISuccess), since pricing may not have started yet.
+    ...    Under ``require_valid`` it also retries while Quote.ValidationResult is set.
+    [Arguments]    ${quote_id}    ${require_priced}    ${require_valid}=${False}
+    ${fields}=    Set Variable If    ${require_valid}    CalculationStatus,ValidationResult    CalculationStatus
+    ${quote}=    SalesforceAPI.Query Record By Id    Quote    ${quote_id}    fields=${fields}
+    ${status}=    Evaluate    $quote['CalculationStatus'] or 'NotStarted'
+    Log    Quote ${quote_id} CalculationStatus: ${status}
+    ${failed}=    _Is Failed Calculation Status    ${status}    ${require_priced}
+    IF    ${failed}
+        RETURN    ${status}
+    END
+    ${busy}=    Evaluate    'Queued' in $status or $status.endswith('InProgress') or $status.endswith('InProcess') or $status in ('Saving', 'TaxCalculationWaiting')
+    IF    ${busy}
+        Fail    msg=Quote ${quote_id} is still calculating (${status}) (will retry).
+    END
+    IF    ${require_priced} and $status not in $QUOTE_CALC_PRICED
+        Fail    msg=Quote ${quote_id} isn't priced yet (${status}) (will retry).
+    END
+    IF    ${require_valid} and $quote['ValidationResult']
+        Fail    msg=Quote ${quote_id} isn't valid yet: CalculationStatus=${status}, ValidationResult=${quote}[ValidationResult] (will retry).
+    END
+    RETURN    ${status}
+
+_Clear Quote Calculation
+    [Documentation]    Internal keyword — reprices ${quote_id} (Place Sales Transaction, pricingPref
+    ...    Force) and waits for it to settle, so a step retried after a platform failure starts
+    ...    from a freshly calculated quote rather than one left SaveFailedOrIncomplete or with a
+    ...    broken context.
+    ...    It doesn't fail the step: a reprice that errors, or a quote that stays failed, is logged
+    ...    as a WARN and the retry goes ahead, so the step's own failure is what gets reported.
+    [Arguments]    ${quote_id}
+    ${repriced}    ${detail}=    Run Keyword And Ignore Error    SalesforceAPI.Reprice Quote Via API    ${quote_id}
+    IF    "${repriced}" == "FAIL"
+        Log    Repricing ${quote_id} before the retry failed: ${detail}    WARN
+        RETURN
+    END
+    ${cleared}    ${detail}=    Run Keyword And Ignore Error
+    ...    Wait For Quote Calculation    ${quote_id}    reprice=${False}
+    IF    "${cleared}" == "FAIL"
+        Log    Quote ${quote_id} didn't recover before the retry: ${detail}    WARN
+    END
+
+_Is Failed Calculation Status
+    [Documentation]    Internal keyword — True for a failed CalculationStatus: any ``*Failed`` value, a
+    ...    @{QUOTE_CALC_FAILED} value, or, under ``require_priced``, CompletedWithoutPricing.
+    [Arguments]    ${status}    ${require_priced}
+    ${failed}=    Evaluate    $status.endswith('Failed') or $status in $QUOTE_CALC_FAILED or ($require_priced and $status == 'CompletedWithoutPricing')
+    RETURN    ${failed}
+
 Wait For Related Record Via API
     [Documentation]    Polls a SOQL query until at least one record is returned.
     ...    Returns the Id of the first matching record.
@@ -1677,6 +1899,347 @@ Wait For Related Record Via API
     ${id}=    Wait Until Keyword Succeeds    ${timeout}    ${interval}
     ...    SalesforceAPI.Verify Related Record Exists    ${soql}
     RETURN    ${id}
+
+# ── Line editor quick add ────────────────────────────────────────────
+
+Add Product Via Quick Add
+    [Documentation]    Adds ${product_name} to ${quote_id} with the line editor's quick add and
+    ...    returns the new QuoteLineItem Id. Steps, read from the live DOM (264, 2026-11-30):
+    ...    the "Add Product Row" button (`runtime_rca-sales-add-product-row-action`) opens a row
+    ...    whose search box has placeholder "Add Product"
+    ...    (`runtime_revenue_foundation-quick-add-container`). Typing alone doesn't search:
+    ...    Enter does. Each result is a `div.product-search-result` with role listitem
+    ...    (`data-id` = price book entry Id and selling model Id) and the name in
+    ...    `.slds-text-heading_small`, inside the container's popover.
+    ...    Choosing one only stages the line ("The line item was added. Click Save to
+    ...    confirm."); Save in the line editor's action bar
+    ...    (`runtime_revenue_foundation-transaction-action-bar`) writes it.
+    ...
+    ...    The quick-add results show name, catalog and price but no selling model, so a product
+    ...    with several selling models lists several rows. This takes the first row whose name
+    ...    matches exactly. Pick the product through Browse Catalogs when the selling model matters.
+    [Arguments]    ${quote_id}    ${product_name}
+    SalesforceAPI.Validate Salesforce Id    ${quote_id}
+    ${product_id}=    SalesforceAPI.Find Product By Name    ${product_name}
+    SalesforceAPI.Validate Salesforce Id    ${product_id}
+    ${before}=    SalesforceAPI.Query Records
+    ...    SELECT Id FROM QuoteLineItem WHERE QuoteId = '${quote_id}' AND Product2Id = '${product_id}' LIMIT 200
+    ${before_count}=    Get Length    ${before}
+    Navigate To Quote    ${quote_id}
+    # Probe, then click Add Product Row at most once: a retried click would add a second row.
+    ${state}=    Wait Until Keyword Succeeds    60s    3s    _Quick Add Box    probe
+    IF    "${state}" == "can_add"
+        _Quick Add Box    click
+        Wait Until Keyword Succeeds    30s    2s    _Quick Add Box Is Open
+    END
+    Sleep    2s    reason=Let the new row's search box finish rendering before typing into it
+    Wait Until Keyword Succeeds    60s    5s    _Search And Pick Quick Add Result    ${product_name}
+    Capture Step Screenshot    quick_add_staged
+    Wait Until Keyword Succeeds    30s    2s    _Click Line Editor Save
+    ${line_id}=    Wait Until Keyword Succeeds    ${ASYNC_TIMEOUT}    ${ASYNC_POLL_INTERVAL}
+    ...    _Quote Line Count Above    ${quote_id}    ${product_id}    ${before_count}
+    Capture Step Screenshot    quick_add_saved
+    Log    Quick add saved ${product_name} on ${quote_id}: ${line_id}
+    RETURN    ${line_id}
+
+_Quote Line Count Above
+    [Arguments]    ${quote_id}    ${product_id}    ${count}
+    ${lines}=    SalesforceAPI.Query Records
+    ...    SELECT Id FROM QuoteLineItem WHERE QuoteId = '${quote_id}' AND Product2Id = '${product_id}' ORDER BY CreatedDate DESC LIMIT 200
+    ${now}=    Get Length    ${lines}
+    Should Be True    ${now} > ${count}    msg=Quote ${quote_id} still has ${now} line(s) for product ${product_id}.
+    RETURN    ${lines}[0][Id]
+
+_Search And Pick Quick Add Result
+    [Documentation]    Searches, waits for the results, and picks ${product_name}; retried as one
+    ...    step, since a search typed while the row re-renders is lost.
+    [Arguments]    ${product_name}
+    _Search Quick Add    ${product_name}
+    Sleep    3s    reason=Allow the quick-add results to load
+    _Click Quick Add Result    ${product_name}
+
+_Quick Add Box
+    [Documentation]    Reads (mode `probe`) or acts on (mode `click`) the line editor's quick add.
+    ...    `probe` returns `open` when a search box with placeholder "Add Product" is shown (an
+    ...    empty quote already shows one in its empty row, live 264, 2026-11-30), `can_add` when
+    ...    only "Add Product Row" buttons are, and fails while neither has rendered. `click` clicks
+    ...    the last "Add Product Row" button (each line has its own) once and returns `clicked`.
+    [Arguments]    ${mode}
+    ${result}=    Execute JavaScript
+    ...    return (function(mode){
+    ...        function deepAll(root, sel, out, depth) {
+    ...            if (depth > 40) return out;
+    ...            var els = root.querySelectorAll(sel);
+    ...            for (var i = 0; i < els.length; i++) { out.push(els[i]); }
+    ...            var all = root.querySelectorAll('*');
+    ...            for (var j = 0; j < all.length; j++) { if (all[j].shadowRoot) deepAll(all[j].shadowRoot, sel, out, depth + 1); }
+    ...            return out;
+    ...        }
+    ...        if (mode === 'probe') {
+    ...            var boxes = deepAll(document, 'runtime_revenue_foundation-quick-add-container', [], 0);
+    ...            for (var b = 0; b < boxes.length; b++) {
+    ...                var inputs = deepAll(boxes[b].shadowRoot || boxes[b], 'input', [], 0);
+    ...                for (var i = 0; i < inputs.length; i++) { if ((inputs[i].getAttribute('placeholder') || '') === 'Add Product') return 'open'; }
+    ...            }
+    ...        }
+    ...        var hosts = deepAll(document, 'runtime_rca-sales-add-product-row-action', [], 0);
+    ...        if (hosts.length === 0) return 'not_ready';
+    ...        if (mode === 'probe') return 'can_add';
+    ...        var btns = deepAll(hosts[hosts.length - 1].shadowRoot || hosts[hosts.length - 1], 'button', [], 0);
+    ...        if (btns.length === 0) return 'not_ready';
+    ...        btns[0].click();
+    ...        return 'clicked';
+    ...    })(arguments[0])
+    ...    ARGUMENTS    ${mode}
+    IF    "${result}" == "not_ready"
+        Fail    msg=Line editor quick add not rendered yet (will retry).
+    END
+    RETURN    ${result}
+
+_Quick Add Box Is Open
+    ${state}=    _Quick Add Box    probe
+    Should Be Equal    ${state}    open    msg=No quick-add search box yet (will retry).
+
+_Search Quick Add
+    [Documentation]    Puts ${product_name} in the quick-add search box with the native value
+    ...    setter (LWC ignores a plain property set) and dispatches Enter on the input, which runs
+    ...    the search. Selenium's `Press Keys` Enter did not reach this input in a headless run
+    ...    (no results); the dispatched keydown/keyup does (live 264, 2026-11-30).
+    [Arguments]    ${product_name}
+    ${result}=    Execute JavaScript
+    ...    return (function(name){
+    ...        function deepAll(root, sel, out, depth) {
+    ...            if (depth > 40) return out;
+    ...            var els = root.querySelectorAll(sel);
+    ...            for (var i = 0; i < els.length; i++) { out.push(els[i]); }
+    ...            var all = root.querySelectorAll('*');
+    ...            for (var j = 0; j < all.length; j++) { if (all[j].shadowRoot) deepAll(all[j].shadowRoot, sel, out, depth + 1); }
+    ...            return out;
+    ...        }
+    ...        var boxes = deepAll(document, 'runtime_revenue_foundation-quick-add-container', [], 0);
+    ...        for (var b = 0; b < boxes.length; b++) {
+    ...            var inputs = deepAll(boxes[b].shadowRoot || boxes[b], 'input', [], 0);
+    ...            for (var i = 0; i < inputs.length; i++) {
+    ...                if ((inputs[i].getAttribute('placeholder') || '') !== 'Add Product') continue;
+    ...                var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    ...                inputs[i].focus();
+    ...                setter.call(inputs[i], name);
+    ...                inputs[i].dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+    ...                var enter = {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, composed: true, cancelable: true};
+    ...                inputs[i].dispatchEvent(new KeyboardEvent('keydown', enter));
+    ...                inputs[i].dispatchEvent(new KeyboardEvent('keyup', enter));
+    ...                return 'set';
+    ...            }
+    ...        }
+    ...        return 'no_search_box';
+    ...    })(arguments[0])
+    ...    ARGUMENTS    ${product_name}
+    IF    "${result}" != "set"
+        Fail    msg=Quick-add search box not ready (${result}) (will retry).
+    END
+
+_Click Quick Add Result
+    [Documentation]    Clicks the first quick-add result whose name is exactly ${product_name}.
+    [Arguments]    ${product_name}
+    ${result}=    Execute JavaScript
+    ...    return (function(name){
+    ...        function deepAll(root, sel, out, depth) {
+    ...            if (depth > 40) return out;
+    ...            var els = root.querySelectorAll(sel);
+    ...            for (var i = 0; i < els.length; i++) { out.push(els[i]); }
+    ...            var all = root.querySelectorAll('*');
+    ...            for (var j = 0; j < all.length; j++) { if (all[j].shadowRoot) deepAll(all[j].shadowRoot, sel, out, depth + 1); }
+    ...            return out;
+    ...        }
+    ...        var boxes = deepAll(document, 'runtime_revenue_foundation-quick-add-container', [], 0);
+    ...        var seen = [];
+    ...        for (var b = 0; b < boxes.length; b++) {
+    ...            var rows = deepAll(boxes[b].shadowRoot || boxes[b], '[role=listitem]', [], 0);
+    ...            for (var r = 0; r < rows.length; r++) {
+    ...                var title = rows[r].querySelector('.slds-text-heading_small');
+    ...                var text = title ? (title.textContent || '').trim() : '';
+    ...                seen.push(text);
+    ...                if (text === name) { rows[r].click(); return 'clicked'; }
+    ...            }
+    ...        }
+    ...        return 'not_found:' + seen.join('|');
+    ...    })(arguments[0])
+    ...    ARGUMENTS    ${product_name}
+    IF    "${result}" != "clicked"
+        Fail    msg=Quick-add result "${product_name}" not shown yet (${result}) (will retry).
+    END
+
+_Click Line Editor Save
+    [Documentation]    Clicks Save in the line editor's action bar, which appears once a change
+    ...    is staged.
+    ${result}=    Execute JavaScript
+    ...    return (function(){
+    ...        function deepAll(root, sel, out, depth) {
+    ...            if (depth > 40) return out;
+    ...            var els = root.querySelectorAll(sel);
+    ...            for (var i = 0; i < els.length; i++) { out.push(els[i]); }
+    ...            var all = root.querySelectorAll('*');
+    ...            for (var j = 0; j < all.length; j++) { if (all[j].shadowRoot) deepAll(all[j].shadowRoot, sel, out, depth + 1); }
+    ...            return out;
+    ...        }
+    ...        var bars = deepAll(document, 'runtime_revenue_foundation-transaction-action-bar', [], 0);
+    ...        for (var b = 0; b < bars.length; b++) {
+    ...            var btns = deepAll(bars[b].shadowRoot || bars[b], 'button', [], 0);
+    ...            for (var i = 0; i < btns.length; i++) {
+    ...                if ((btns[i].textContent || '').trim() !== 'Save') continue;
+    ...                if (btns[i].disabled) return 'save_disabled';
+    ...                btns[i].click();
+    ...                return 'clicked';
+    ...            }
+    ...        }
+    ...        return 'no_save_button';
+    ...    })()
+    IF    "${result}" != "clicked"
+        Fail    msg=Line editor Save not ready (${result}) (will retry).
+    END
+
+# ── Line editor group ramp ───────────────────────────────────────────
+
+Create Group Ramp Schedule
+    [Documentation]    Creates an Annual group ramp schedule on ${quote_id} with the quote's
+    ...    "Create Ramp Schedule" action and returns the parent QuoteLineGroup Id. Sets Duration
+    ...    to ${duration_months} and Trial Segment to No (the window defaults to 40 months with a
+    ...    30-day trial), keeps the default name, start date and Annual segment type, and leaves
+    ...    the segments' uplift and discount blank. Checks that the parent group and one ramped
+    ...    Yearly segment per 12 months exist afterwards, so ${duration_months} must be a multiple
+    ...    of 12. Lines already on the quote move to a separate non-ramp group.
+    ...
+    ...    Live DOM (264, 2026-11-30): the window is a screen flow with three components,
+    ...    `runtime_rca-guided-ramp-details` (name, segment type, start date, Duration (Months)),
+    ...    `runtime_rca-guided-ramp-trial-conf` (Trial Segment radios) and
+    ...    `runtime_rca-guided-ramp-preview` (the segment preview and Create). The duration and
+    ...    trial set by script both update the preview. This only creates the schedule: adding
+    ...    products to its segments is a separate step, and its segment-choice radio needs a real
+    ...    pointer click (ramped-quotes/ui-group-ramp.md).
+    [Arguments]    ${quote_id}    ${duration_months}=36
+    SalesforceAPI.Validate Salesforce Id    ${quote_id}
+    ${segments}=    Evaluate    int(${duration_months}) // 12
+    Should Be True    int(${duration_months}) % 12 == 0 and ${segments} > 0
+    ...    msg=Duration ${duration_months} isn't a whole number of years.
+    Navigate To Quote    ${quote_id}
+    Click Highlights Panel Action    Create Ramp Schedule
+    Wait Until Keyword Succeeds    60s    3s    _Set Ramp Schedule Duration And No Trial    ${duration_months}
+    Wait Until Keyword Succeeds    30s    2s    _Ramp Preview Shows Segments    ${segments}
+    Capture Step Screenshot    ramp_schedule_preview
+    Wait Until Keyword Succeeds    30s    2s    _Click Ramp Schedule Create
+    ${parent_id}=    Wait Until Keyword Succeeds    ${ASYNC_TIMEOUT}    ${ASYNC_POLL_INTERVAL}
+    ...    _Ramp Schedule Saved    ${quote_id}    ${segments}
+    Capture Step Screenshot    ramp_schedule_created
+    Log    Group ramp schedule ${parent_id} on ${quote_id}: ${segments} yearly segments
+    RETURN    ${parent_id}
+
+_Ramp Schedule Saved
+    [Arguments]    ${quote_id}    ${segments}
+    ${parents}=    SalesforceAPI.Query Records
+    ...    SELECT ParentQuoteLineGroupId FROM QuoteLineGroup WHERE QuoteId = '${quote_id}' AND IsRamped = true AND SegmentType = 'Yearly' AND ParentQuoteLineGroupId != null ORDER BY CreatedDate DESC LIMIT 200
+    ${count}=    Get Length    ${parents}
+    Should Be True    ${count} >= ${segments}    msg=Quote ${quote_id} has ${count} ramped yearly segment(s) so far, expected ${segments}.
+    ${parent_id}=    Set Variable    ${parents}[0][ParentQuoteLineGroupId]
+    ${mine}=    SalesforceAPI.Query Records
+    ...    SELECT Id FROM QuoteLineGroup WHERE ParentQuoteLineGroupId = '${parent_id}' AND IsRamped = true AND SegmentType = 'Yearly' LIMIT 200
+    ${mine_count}=    Get Length    ${mine}
+    Should Be Equal As Integers    ${mine_count}    ${segments}
+    ...    msg=Ramp schedule ${parent_id} has ${mine_count} yearly segment(s), expected ${segments}.
+    RETURN    ${parent_id}
+
+_Set Ramp Schedule Duration And No Trial
+    [Arguments]    ${duration_months}
+    ${result}=    Execute JavaScript
+    ...    return (function(months){
+    ...        function deepAll(root, sel, out, depth) {
+    ...            if (depth > 45) return out;
+    ...            var els = root.querySelectorAll(sel);
+    ...            for (var i = 0; i < els.length; i++) { out.push(els[i]); }
+    ...            var all = root.querySelectorAll('*');
+    ...            for (var j = 0; j < all.length; j++) { if (all[j].shadowRoot) deepAll(all[j].shadowRoot, sel, out, depth + 1); }
+    ...            return out;
+    ...        }
+    ...        var details = deepAll(document, 'runtime_rca-guided-ramp-details', [], 0);
+    ...        var trials = deepAll(document, 'runtime_rca-guided-ramp-trial-conf', [], 0);
+    ...        if (details.length === 0 || trials.length === 0) return 'window_not_ready';
+    ...        var fields = deepAll(details[0].shadowRoot || details[0], 'lightning-input', [], 0);
+    ...        var duration = null;
+    ...        for (var f = 0; f < fields.length; f++) { if (/Duration/.test(fields[f].label || '')) duration = fields[f]; }
+    ...        if (!duration) return 'no_duration_field';
+    ...        var input = deepAll(duration.shadowRoot || duration, 'input', [], 0)[0];
+    ...        if (!input) return 'no_duration_input';
+    ...        var setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    ...        input.focus();
+    ...        setter.call(input, String(months));
+    ...        input.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+    ...        input.dispatchEvent(new Event('change', {bubbles: true, composed: true}));
+    ...        input.blur();
+    ...        input.dispatchEvent(new FocusEvent('focusout', {bubbles: true, composed: true}));
+    ...        var radios = deepAll(trials[0].shadowRoot || trials[0], 'input[type=radio]', [], 0);
+    ...        var no = null;
+    ...        for (var r = 0; r < radios.length; r++) { if (radios[r].value === 'No') no = radios[r]; }
+    ...        if (!no) return 'no_trial_radio';
+    ...        if (!no.checked) no.click();
+    ...        return (input.value === String(months) && no.checked) ? 'set' : 'not_applied:' + input.value + '/' + no.checked;
+    ...    })(arguments[0])
+    ...    ARGUMENTS    ${duration_months}
+    IF    "${result}" != "set"
+        Fail    msg=Create Ramp Schedule window not ready (${result}) (will retry).
+    END
+
+_Ramp Preview Shows Segments
+    [Documentation]    The preview has one row per segment, keyed by kind (live DOM, 264):
+    ...    `trial-…`, `year-…`, `prorata-…`, plus a `HEADER` row. With no trial and a whole
+    ...    number of years it must show ${segments} year rows and nothing else.
+    [Arguments]    ${segments}
+    ${result}=    Execute JavaScript
+    ...    return (function(){
+    ...        function deepAll(root, sel, out, depth) {
+    ...            if (depth > 45) return out;
+    ...            var els = root.querySelectorAll(sel);
+    ...            for (var i = 0; i < els.length; i++) { out.push(els[i]); }
+    ...            var all = root.querySelectorAll('*');
+    ...            for (var j = 0; j < all.length; j++) { if (all[j].shadowRoot) deepAll(all[j].shadowRoot, sel, out, depth + 1); }
+    ...            return out;
+    ...        }
+    ...        var previews = deepAll(document, 'runtime_rca-guided-ramp-preview', [], 0);
+    ...        if (previews.length === 0) return 'no_preview';
+    ...        var rows = deepAll(previews[0].shadowRoot || previews[0], 'tbody tr[data-row-key-value]', [], 0);
+    ...        var years = 0, other = [];
+    ...        for (var i = 0; i < rows.length; i++) {
+    ...            var key = rows[i].getAttribute('data-row-key-value') || '';
+    ...            if (key.indexOf('year-') === 0) years++; else other.push(key.split('-')[0]);
+    ...        }
+    ...        return years + ' year, other: ' + (other.join(',') || 'none');
+    ...    })()
+    Should Be Equal    ${result}    ${segments} year, other: none
+    ...    msg=Ramp preview shows ${result}; expected ${segments} year rows and nothing else (will retry).
+
+_Click Ramp Schedule Create
+    ${result}=    Execute JavaScript
+    ...    return (function(){
+    ...        function deepAll(root, sel, out, depth) {
+    ...            if (depth > 45) return out;
+    ...            var els = root.querySelectorAll(sel);
+    ...            for (var i = 0; i < els.length; i++) { out.push(els[i]); }
+    ...            var all = root.querySelectorAll('*');
+    ...            for (var j = 0; j < all.length; j++) { if (all[j].shadowRoot) deepAll(all[j].shadowRoot, sel, out, depth + 1); }
+    ...            return out;
+    ...        }
+    ...        var previews = deepAll(document, 'runtime_rca-guided-ramp-preview', [], 0);
+    ...        if (previews.length === 0) return 'no_preview';
+    ...        var btns = deepAll(previews[0].shadowRoot || previews[0], 'button', [], 0);
+    ...        for (var i = 0; i < btns.length; i++) {
+    ...            if ((btns[i].textContent || '').trim() !== 'Create') continue;
+    ...            if (btns[i].disabled) return 'create_disabled';
+    ...            btns[i].click();
+    ...            return 'clicked';
+    ...        }
+    ...        return 'no_create_button';
+    ...    })()
+    IF    "${result}" != "clicked"
+        Fail    msg=Create Ramp Schedule's Create not ready (${result}) (will retry).
+    END
 
 # ── Verification ─────────────────────────────────────────────────────
 
@@ -1748,13 +2311,214 @@ Pause For Recording If Enabled
 
 # ── Verification ─────────────────────────────────────────────────────
 
-Verify Assets Exist On Account
-    [Documentation]    Checks that at least 1 Asset exists on the Account. Fails if not (for retry).
-    [Arguments]    ${account_id}
-    ${asset_count}=    SalesforceAPI.Get Asset Count For Account    ${account_id}
-    Log    Asset count: ${asset_count}
-    Should Be True    ${asset_count} > 0
-    ...    msg=No assets yet on Account ${account_id} (will retry).
+Create Contract From Quote
+    [Documentation]    Creates a Contract from ${quote_id} the way a rep does: the Quote's
+    ...    ``New Contract`` action, which Revenue Settings routes to the
+    ...    ``RLM_CreateContractFromQuote`` flow. Checks the renewal term the flow set,
+    ...    activates the Contract and returns its Id. The Order created from the Quote
+    ...    afterwards picks the Contract up and links its Assets to it
+    ...    (AssetContractRelationship).
+    ...
+    ...    The flow is what makes contract-first renewals work. The standard
+    ...    ``createContract`` action on its own leaves ``RenewalTerm2`` / ``RenewalTermUnit``
+    ...    blank, so the Assets get no renewal term, ``getRenewableAssetsSummary`` fails ("All
+    ...    assets in a request must have values for RenewalTermUnit and RenewalTerm") and no
+    ...    renewal Opportunity is created (live-checked on 264). So this keyword must not set
+    ...    the renewal term itself: that would hide a regression in the flow. Setting
+    ...    ``Order.ContractId`` directly is not a substitute either: it creates no
+    ...    AssetContractRelationship rows and fails the same way.
+    ...
+    ...    ⚠ Retried once, but only when the flow says so. Live 2026-10-13, intermittently, on a
+    ...    priced quote: "The contract could not be created. Your contract couldn't be created. Ask
+    ...    your Salesforce admin to turn on context definitions and ensure they're mapped to
+    ...    contracts." and no Contract. The same quote succeeds on a second try. The retry runs
+    ...    only when that message is on screen, so a contract that's merely slow to appear is
+    ...    never created twice.
+    ...
+    ...    ``contract_price_option`` picks the flow's contract-price choice by the label before its
+    ...    colon: ``None`` (the flow's default), ``Discount`` or ``Net Unit Price``
+    ...    (``\${CONTRACT_PRICE_CHOICES}`` maps them to the flow's choice names). With an option
+    ...    other than None, every ContractItemPrice the Contract gets must have an EndDate before
+    ...    activation. It may get none, when no quote line has a discount (Discount) or a net unit
+    ...    price (Net Unit Price). Live 2026-10-22: a one-time quote line has no dates, so
+    ...    ``createContract`` left its ContractItemPrice without an EndDate and activation failed;
+    ...    the flow now dates those from the Contract.
+    ...
+    ...    Contracts the Quote already had are excluded, so a rerun on the same Quote finds the new one.
+    [Arguments]    ${quote_id}    ${contract_price_option}=None
+    SalesforceAPI.Validate Salesforce Id    ${quote_id}
+    Dictionary Should Contain Key    ${CONTRACT_PRICE_CHOICES}    ${contract_price_option}
+    ...    msg=contract_price_option must be one of ${CONTRACT_PRICE_CHOICES.keys()}, not "${contract_price_option}"
+    Wait For Quote Calculation    ${quote_id}    require_priced=${True}
+    ${earlier}=    SalesforceAPI.Query Records
+    ...    SELECT Id FROM Contract WHERE SourceQuoteId = '${quote_id}' LIMIT 200
+    ${earlier_ids}=    Evaluate    ", ".join("'" + r["Id"] + "'" for r in $earlier)
+    ${not_earlier}=    Set Variable If    $earlier_ids    AND Id NOT IN (${earlier_ids})    ${EMPTY}
+    ${contract_soql}=    Set Variable
+    ...    SELECT Id FROM Contract WHERE SourceQuoteId = '${quote_id}' ${not_earlier} ORDER BY CreatedDate DESC LIMIT 1
+    _Submit New Contract Flow    ${quote_id}    ${contract_price_option}    ${contract_soql}
+    ${created}=    Run Keyword And Return Status
+    ...    Wait For Related Record Via API    ${contract_soql}    timeout=45s    interval=3s
+    IF    not ${created}
+        ${flow_failed}=    _Page Shows Text    The contract could not be created
+        IF    ${flow_failed}
+            Log    New Contract on ${quote_id} failed in the flow; retrying once.    WARN
+            _Submit New Contract Flow    ${quote_id}    ${contract_price_option}    ${contract_soql}
+        END
+    END
+    ${contract_id}=    Wait For Related Record Via API    ${contract_soql}
+    # The test bundle is a 12-month Annual subscription: 12 months, renewed as 1 Annual term.
+    SalesforceAPI.Verify Field Value Via API    Contract    ${contract_id}    ContractTerm    12
+    ${renewal_term}=    SalesforceAPI.Query Field Value    Contract    ${contract_id}    RenewalTerm2
+    Should Be Equal As Numbers    ${renewal_term}    1
+    ...    msg=Contract ${contract_id} RenewalTerm2 is ${renewal_term}, expected 1
+    SalesforceAPI.Verify Field Value Via API    Contract    ${contract_id}    RenewalTermUnit    Annual
+    IF    "${contract_price_option}" != "None"
+        _Verify Contract Item Prices Have End Dates    ${contract_id}
+    END
+    ${result}=    Run Process    sf    data    update    record    -o    ${ORG_ALIAS}
+    ...    --sobject    Contract    --record-id    ${contract_id}
+    ...    --values    Status\=Activated    --json    shell=False
+    Should Be Equal As Integers    ${result.rc}    0
+    ...    msg=Could not activate Contract ${contract_id}: ${result.stdout}
+    Log    Created and activated Contract ${contract_id} from Quote ${quote_id}
+    RETURN    ${contract_id}
+
+_Submit New Contract Flow
+    [Documentation]    Internal keyword — runs the Quote's ``New Contract`` action, picks
+    ...    ${contract_price_option} unless it is the default None, and clicks the flow's Create
+    ...    button. A price option leads to a "Create contract prices?" screen when quote lines
+    ...    match it, with a second Create button; with no matching lines the flow skips it. So
+    ...    this waits until that screen, the flow's error or the contract (${contract_soql})
+    ...    appears, rather than checking once and missing a screen that renders late.
+    [Arguments]    ${quote_id}    ${contract_price_option}    ${contract_soql}
+    Navigate To Quote    ${quote_id}
+    Click Highlights Panel Action    New Contract
+    Sleep    5s    reason=Allow RLM_CreateContractFromQuote flow to initialize
+    IF    "${contract_price_option}" != "None"
+        _Select Radio And Settle    ${CONTRACT_PRICE_CHOICES}[${contract_price_option}]
+        ...    screenshot=contract_price_option_not_selected
+    END
+    Wait Until Keyword Succeeds    30s    3s    _Click Flow Navigation Button    Create
+    IF    "${contract_price_option}" != "None"
+        ${screen}=    Wait Until Keyword Succeeds    45s    3s
+        ...    _Contract Prices Screen Or Result    ${contract_soql}
+        IF    "${screen}" == "confirmation"
+            Capture Step Screenshot    contract_prices_confirmation
+            Wait Until Keyword Succeeds    30s    3s    _Click Flow Navigation Button    Create
+        END
+    END
+    Capture Step Screenshot    contract_flow_submitted
+
+_Contract Prices Screen Or Result
+    [Documentation]    Internal keyword — returns ``confirmation`` once the flow shows its "Create
+    ...    contract prices?" screen, ``failed`` once it shows its error, or ``created`` once
+    ...    ${contract_soql} finds the contract (no quote line matched the price option, so the
+    ...    flow skipped the screen). Fails while none of them has appeared, so it can be retried.
+    [Arguments]    ${contract_soql}
+    ${confirm}=    _Page Shows Text    Create contract prices?
+    IF    ${confirm}    RETURN    confirmation
+    ${failed}=    _Page Shows Text    The contract could not be created
+    IF    ${failed}    RETURN    failed
+    ${contracts}=    SalesforceAPI.Query Records    ${contract_soql}
+    IF    $contracts    RETURN    created
+    Fail    msg=Neither the "Create contract prices?" screen nor a contract has appeared yet (will retry).
+
+_Verify Contract Item Prices Have End Dates
+    [Documentation]    Internal keyword — fails if any ContractItemPrice on ${contract_id} lacks an
+    ...    EndDate. Contract activation rejects a ContractItemPrice without one, so this names the
+    ...    cause before activation would fail. A Contract with no ContractItemPrice passes: the
+    ...    flow creates none when no quote line matches the price option.
+    [Arguments]    ${contract_id}
+    ${prices}=    SalesforceAPI.Query Records
+    ...    SELECT Id, StartDate, EndDate FROM ContractItemPrice WHERE ContractId = '${contract_id}' LIMIT 200
+    ${count}=    Get Length    ${prices}
+    Log    Contract ${contract_id} has ${count} ContractItemPrice record(s): ${prices}
+    ${undated}=    Evaluate    [r["Id"] for r in $prices if not r.get("EndDate")]
+    Should Be Empty    ${undated}
+    ...    msg=ContractItemPrice records on ${contract_id} without an EndDate: ${undated}
+
+_Page Shows Text
+    [Documentation]    Internal keyword — True if ${text} appears anywhere on the page, including
+    ...    inside shadow roots (``Page Should Contain`` doesn't look there, and flow screens
+    ...    render inside them).
+    [Arguments]    ${text}
+    ${found}=    Execute JavaScript
+    ...    return (function(text){
+    ...        function walk(root, depth) {
+    ...            if (depth > 30) return false;
+    ...            if ((root.textContent || '').indexOf(text) >= 0) return true;
+    ...            var all = root.querySelectorAll('*');
+    ...            for (var i = 0; i < all.length; i++) {
+    ...                if (all[i].shadowRoot && walk(all[i].shadowRoot, depth + 1)) return true;
+    ...            }
+    ...            return false;
+    ...        }
+    ...        return walk(document.documentElement, 0);
+    ...    })(arguments[0])
+    ...    ARGUMENTS    ${text}
+    RETURN    ${found}
+
+_Click Flow Navigation Button
+    [Documentation]    Internal keyword. Clicks the button labelled ${label} inside the
+    ...    running screen flow, searching through shadow roots. ``Advance Through Flow Screens`` only
+    ...    knows the generic labels (Next, Finish, ...), not a flow's custom one such as Create.
+    [Arguments]    ${label}
+    ${result}=    Execute JavaScript
+    ...    return (function(label){
+    ...        function find(root){
+    ...            var all = root.querySelectorAll('*');
+    ...            for (var i = 0; i < all.length; i++) {
+    ...                if (all[i].tagName === 'BUTTON' && all[i].textContent.trim() === label) {
+    ...                    all[i].click(); return 'clicked';
+    ...                }
+    ...                if (all[i].shadowRoot) { var r = find(all[i].shadowRoot); if (r) return r; }
+    ...            }
+    ...            return null;
+    ...        }
+    ...        var flow = document.querySelector('flowruntime-flow');
+    ...        return find(flow ? (flow.shadowRoot || flow) : document) || 'not found';
+    ...    })(arguments[0])
+    ...    ARGUMENTS    ${label}
+    Should Be Equal    ${result}    clicked    msg=Flow button "${label}" not found
+    Sleep    3s    reason=Allow flow to process
+
+Wait For Assets From Order
+    [Documentation]    Waits for ${order_id}'s activation to produce Assets.
+    ...
+    ...    ⚠ Assetization is asynchronous and, intermittently, never starts. Live 2026-10-13: an
+    ...    order activated at 20:04Z produced no AssetizationAsyncJob tracker at all in 3 minutes,
+    ...    while every other activation that day produced assets within 2 seconds. So after
+    ...    ${first_wait} with no assets, assetization is requested once directly (the documented
+    ...    ``createOrUpdateAssetFromOrder`` invocable action), with a WARN, and the wait continues.
+    ...    The action needs the Assetize Order permission set, which builds grant through the
+    ...    RLM_PSL permission set group; if the run user lacks it, the refusal is logged and the
+    ...    wait simply continues.
+    ...    The check is scoped to ${order_id} (assets whose AssetActionSource points at its order
+    ...    products), so assets left by an earlier run can't satisfy it.
+    [Arguments]    ${order_id}    ${first_wait}=90s
+    SalesforceAPI.Validate Salesforce Id    ${order_id}
+    # Run the query once outside the retry, so a query the org rejects fails here at once
+    # instead of being polled as "no assets yet" and triggering a direct assetization.
+    ${soql}=    _Order Asset Source Soql    ${order_id}
+    SalesforceAPI.Query Records    ${soql}
+    ${found}=    Run Keyword And Return Status    Wait Until Keyword Succeeds    ${first_wait}    ${ASYNC_POLL_INTERVAL}
+    ...    SalesforceAPI.Verify Related Record Exists    ${soql}
+    IF    not ${found}
+        Log    No assets ${first_wait} after activating ${order_id}; requesting assetization directly.    WARN
+        ${requested}    ${detail}=    Run Keyword And Ignore Error    SalesforceAPI.Assetize Order Via API    ${order_id}
+        IF    "${requested}" == "FAIL"
+            Log    Direct assetization was refused (needs Assetize Order, granted via RLM_PSL): ${detail}    WARN
+        END
+        Wait Until Keyword Succeeds    ${ASYNC_TIMEOUT}    ${ASYNC_POLL_INTERVAL}
+        ...    SalesforceAPI.Verify Related Record Exists    ${soql}
+    END
+
+_Order Asset Source Soql
+    [Documentation]    Internal keyword — SOQL for an asset action whose source is one of
+    ...    ${order_id}'s order products (validated by the caller).
+    [Arguments]    ${order_id}
+    RETURN    SELECT Id FROM AssetActionSource WHERE ReferenceEntityItemId IN (SELECT Id FROM OrderItem WHERE OrderId = '${order_id}') LIMIT 1
 
 Verify Renewal Opportunity Includes Product
     [Documentation]    Asserts the renewal Opportunity produced on order activation carries a
@@ -1772,17 +2536,100 @@ Verify Renewal Opportunity Includes Product
     ...    The preceding run, whose order had no maintenance line, produced 4 (28,500 vs 33,900 —
     ...    a difference of exactly 5,400).
     ...
-    ...    Scoped to `Opportunity.Name = 'Renewal Forecast Opportunity'` — the constant
-    ...    `RLM_CreateUpdateRenewalOpportunities` sets on the Opportunity it creates (the only
-    ...    field the flow deterministically sets that this test can match on). Without this,
-    ...    the query would also match an OpportunityLineItem synced onto the SOURCE Opportunity
-    ...    from the Quote (standard Quote-Opportunity line sync), which would pass this
-    ...    assertion even if the renewal flow never fired — defeating the point of the check.
-    [Arguments]    ${account_id}    ${product_name}
+    ...    Scoped to `Opportunity.Type = 'Existing Business'` — the `RenewalOpportunityType`
+    ...    constant `RLM_CreateUpdateRenewalOpportunities` sets on the Opportunity it creates (its
+    ...    Name comes from a formula of account name and end date, so it isn't a fixed value to
+    ...    match) — and to Opportunities other than ${source_opportunity_id}, the one the Quote
+    ...    was created from. Without this, the query would also match an OpportunityLineItem
+    ...    synced onto the SOURCE Opportunity from the Quote (standard Quote-Opportunity line
+    ...    sync), which would pass this assertion even if the renewal flow never fired —
+    ...    defeating the point of the check.
+    ...
+    ...    ⚠ Reset Test Account does NOT remove earlier renewal Opportunities. Live 2026-10-13: the
+    ...    contract-first test's renewal (ContractId set) survived the next run's reset, and the
+    ...    next no-contract test matched it before its own flow had fired, failing on
+    ...    ContractId 800… != None. So the query also requires the Opportunity LINE to have been
+    ...    created at or after ${order_id}'s ActivatedDate (server time, so local clock skew can't
+    ...    matter): only a line this activation produced can satisfy it.
+    ...
+    ...    The line's age is the test, not the Opportunity's. The flow reuses an open renewal
+    ...    Opportunity of the same account, contract, currency, name and close date, so a rerun on
+    ...    the same account adds this order's line to the Opportunity an earlier run created.
+    ...    Requiring a new Opportunity would fail that correct result.
+    ...
+    ...    Then checks the fields the flow copies onto the Opportunity it creates: ContractId and
+    ...    CurrencyIsoCode must equal ${order_id}'s (in the no-contract test both ContractIds are
+    ...    blank; ``Quote To Order With Contract`` gives the order a real one), and the Name must
+    ...    contain ` - Renewal - `, the OpportunityName constant as RenewalOpportunityNameFormula
+    ...    places it.
+    [Arguments]    ${account_id}    ${product_name}    ${source_opportunity_id}    ${order_id}
     SalesforceAPI.Validate Salesforce Id    ${account_id}
+    SalesforceAPI.Validate Salesforce Id    ${source_opportunity_id}
+    SalesforceAPI.Validate Salesforce Id    ${order_id}
+    ${product_id}=    SalesforceAPI.Find Product By Name    ${product_name}
+    SalesforceAPI.Validate Salesforce Id    ${product_id}
+    ${activated}=    SalesforceAPI.Query Record By Id    Order    ${order_id}    fields=ActivatedDate
+    Should Be True    $activated['ActivatedDate']
+    ...    msg=Order ${order_id} has no ActivatedDate, so its renewal can't be told apart from an earlier one.
+    ${since}=    Evaluate    $activated['ActivatedDate'][:19] + 'Z'
+    Should Match Regexp    ${since}    ^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$
+    ...    msg=Order ${order_id} ActivatedDate isn't a timestamp: ${activated}[ActivatedDate]
+    ${line_id}=    Wait For Related Record Via API
+    ...    SELECT Id FROM OpportunityLineItem WHERE Opportunity.AccountId = '${account_id}' AND Opportunity.Type = 'Existing Business' AND OpportunityId != '${source_opportunity_id}' AND CreatedDate >= ${since} AND Product2Id = '${product_id}' ORDER BY CreatedDate DESC LIMIT 1
+    Log    Renewal opportunity line for ${product_name}: ${line_id}
+    ${line}=    SalesforceAPI.Query Record By Id    OpportunityLineItem    ${line_id}    fields=OpportunityId
+    ${renewal}=    SalesforceAPI.Query Record By Id    Opportunity    ${line}[OpportunityId]
+    ...    fields=Name,ContractId,CurrencyIsoCode
+    ${order}=    SalesforceAPI.Query Record By Id    Order    ${order_id}    fields=ContractId,CurrencyIsoCode
+    Log    Renewal opportunity ${line}[OpportunityId]: ${renewal}[Name], contract ${renewal}[ContractId], currency ${renewal}[CurrencyIsoCode]
+    Should Be Equal    ${renewal}[ContractId]    ${order}[ContractId]
+    ...    msg=Renewal Opportunity.ContractId should be the order's ContractId.
+    Should Be Equal    ${renewal}[CurrencyIsoCode]    ${order}[CurrencyIsoCode]
+    ...    msg=Renewal Opportunity.CurrencyIsoCode should be the order's CurrencyIsoCode.
+    Should Contain    ${renewal}[Name]    ${SPACE}- Renewal -${SPACE}
+    ...    msg=Renewal Opportunity.Name should come from RenewalOpportunityNameFormula.
+    RETURN    ${line_id}
+
+Generate Renewal Quote From Opportunity
+    [Documentation]    Runs the repo's "Generate Renewal Quote" quick action (flow
+    ...    `RLM_CreateQuoteFromRenewalOpp`, unpackaged/post_utils) on ${renewal_opportunity_id}
+    ...    through the UI and returns the Id of the quote it creates on that Opportunity.
+    ...
+    ...    The flow stops without a quote when the Opportunity already has one (its repeat
+    ...    guard), so this fails first, with that reason, if one is already there. Reset Test
+    ...    Account deletes the account's quotes but not its renewal Opportunities, so a rerun on
+    ...    the same account reaches here with the earlier run's renewal Opportunity and no quote.
+    [Arguments]    ${renewal_opportunity_id}
+    SalesforceAPI.Validate Salesforce Id    ${renewal_opportunity_id}
+    ${existing}=    SalesforceAPI.Query Records
+    ...    SELECT Id FROM Quote WHERE OpportunityId = '${renewal_opportunity_id}' LIMIT 1
+    Should Be Empty    ${existing}
+    ...    msg=Renewal Opportunity ${renewal_opportunity_id} already has a quote, so Generate Renewal Quote would stop at its repeat guard.
+    # The action sits on RLM_Opportunity_Record_Page, which is assigned for the Revenue Cloud
+    # app: opened from another app, the page has no Generate Renewal Quote (live 264, 2026-11-30).
+    Navigate To App    Revenue Cloud
+    Navigate To Opportunity    ${renewal_opportunity_id}
+    Click Highlights Panel Action    Generate Renewal Quote
+    Sleep    5s    reason=Allow the screen flow to load its confirmation screen
+    Capture Step Screenshot    renewal_quote_confirmation
+    # The confirmation screen's button is labelled "Create Quote", which Advance Through Flow
+    # Screens doesn't know (live 264, 2026-11-30).
+    Wait Until Keyword Succeeds    30s    3s    _Click Flow Navigation Button    Create Quote
+    ${quote_id}=    Wait For Related Record Via API
+    ...    SELECT Id FROM Quote WHERE OpportunityId = '${renewal_opportunity_id}' ORDER BY CreatedDate DESC LIMIT 1
+    Capture Step Screenshot    renewal_quote_created
+    Log    Generate Renewal Quote created quote ${quote_id} on ${renewal_opportunity_id}
+    RETURN    ${quote_id}
+
+Verify Renewal Quote Renews Product
+    [Documentation]    Asserts ${quote_id} has a line for ${product_name} whose quote action is
+    ...    Renew, the line Initiate Renewal writes for a renewed asset. Polls, because the
+    ...    lines can land after the quote record.
+    [Arguments]    ${quote_id}    ${product_name}
+    SalesforceAPI.Validate Salesforce Id    ${quote_id}
     ${product_id}=    SalesforceAPI.Find Product By Name    ${product_name}
     SalesforceAPI.Validate Salesforce Id    ${product_id}
     ${line_id}=    Wait For Related Record Via API
-    ...    SELECT Id FROM OpportunityLineItem WHERE Opportunity.AccountId = '${account_id}' AND Opportunity.Name = 'Renewal Forecast Opportunity' AND Product2Id = '${product_id}' ORDER BY CreatedDate DESC LIMIT 1
-    Log    Renewal opportunity line for ${product_name}: ${line_id}
+    ...    SELECT Id FROM QuoteLineItem WHERE QuoteId = '${quote_id}' AND Product2Id = '${product_id}' AND QuoteAction.Type = 'Renew' LIMIT 1
+    Log    Renewal quote line for ${product_name}: ${line_id}
     RETURN    ${line_id}

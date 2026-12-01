@@ -6,6 +6,11 @@ introduced in API v65.0. It is inaccessible via standard SOAP/REST APIs
 (apiAccess="never") and must be accessed through the Tooling API at:
   /services/data/v{api_version}/tooling/sobjects/CustomFulfillmentScopeCnfg
 
+ItemContextTag must resolve to a STRING context attribute, including when the
+scope is used for product decomposition. A LOOKUP attribute is rejected even
+if its runtime value is an ID represented as text. See the qb-dro README for
+the live-verified Group_Identifier limitation and the Ramp_Identifier alternative.
+
 Supported operations:
   list     — query records and log to console
   extract  — query records and write to output_file (JSON array)
@@ -16,12 +21,17 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+# Import before CumulusCI: cumulusci's project_config does sys.modules.setdefault("tasks", <synthetic>) and then
+# sets tasks.__path__ = [], which empties the repo package's path, so a later `tasks.soql_utils` import fails.
+from tasks.soql_utils import option_flag, project_api_version, soql_quote
+
 try:
-    from cumulusci.core.tasks import BaseTask
+    from cumulusci.tasks.salesforce import BaseSalesforceTask
     from cumulusci.core.exceptions import TaskOptionsError
 except ImportError:
-    BaseTask = object
+    BaseSalesforceTask = object
     TaskOptionsError = Exception
+
 
 OBJECT_NAME = "CustomFulfillmentScopeCnfg"
 DEFAULT_OUTPUT_FILE = "datasets/tooling/CustomFulfillmentScopeCnfg.json"
@@ -64,7 +74,7 @@ class ToolingWriteError(TaskOptionsError):
         self.body = body
 
 
-class ManageFulfillmentScopeCnfg(BaseTask):
+class ManageFulfillmentScopeCnfg(BaseSalesforceTask):
     task_options = {
         "operation": {
             "description": (
@@ -97,12 +107,12 @@ class ManageFulfillmentScopeCnfg(BaseTask):
         "api_version": {
             "description": (
                 f"Salesforce API version override (minimum {MIN_API_VERSION}). "
-                "Default: project/org version."
+                "Default: the project API version."
             ),
             "required": False,
         },
         "dry_run": {
-            "description": "If true, log intended changes without writing to the org.",
+            "description": "If true, log intended changes without writing to the org. Blank is the default; a list or an unparseable value is refused.",
             "required": False,
         },
         "on_invalid_context_tag": {
@@ -135,6 +145,7 @@ class ManageFulfillmentScopeCnfg(BaseTask):
     # ------------------------------------------------------------------ #
 
     def _run_task(self):
+        option_flag(self.options.get("dry_run"), "dry_run", TaskOptionsError)  # refuse before any file or request
         operation = self.options.get("operation", "").lower().strip()
         if operation == "list":
             self._list_records()
@@ -158,13 +169,7 @@ class ManageFulfillmentScopeCnfg(BaseTask):
         access_token = self.org_config.access_token
         instance_url = self.org_config.instance_url
 
-        api_version = (
-            self.options.get("api_version")
-            or getattr(self.org_config, "api_version", None)
-            or getattr(
-                self.project_config, "project__package__api_version", "68.0"
-            )
-        )
+        api_version = project_api_version(self.project_config, TaskOptionsError, option=self.options.get("api_version"))
         # Enforce minimum version
         try:
             if float(api_version) < float(MIN_API_VERSION):
@@ -295,7 +300,8 @@ class ManageFulfillmentScopeCnfg(BaseTask):
             raise TaskOptionsError("input_file must contain a JSON array of records")
 
         key_field = self.options.get("key_field") or "DeveloperName"
-        dry_run = str(self.options.get("dry_run", "")).lower() in {"1", "true", "yes"}
+        # option_flag: blank is false, padded text is read, a list or "maybe" is refused by name.
+        dry_run = option_flag(self.options.get("dry_run"), "dry_run", TaskOptionsError)
         on_invalid_context_tag = (
             str(self.options.get("on_invalid_context_tag") or "fail").lower().strip()
         )
@@ -363,8 +369,7 @@ class ManageFulfillmentScopeCnfg(BaseTask):
         chunk_size = 50
         for i in range(0, len(key_values), chunk_size):
             chunk = key_values[i : i + chunk_size]
-            escaped = [str(v).replace(chr(39), chr(92) + chr(39)) for v in chunk]
-            in_clause = ", ".join(f"'{v}'" for v in escaped)
+            in_clause = ", ".join(soql_quote(v) for v in chunk)
             records = self._query(
                 access_token,
                 instance_url,
@@ -480,8 +485,8 @@ class ManageFulfillmentScopeCnfg(BaseTask):
                 "agrees with itself and this will create normally."
             )
             self.logger.warning(
-                "Downstream data in datasets/sfdmu/qb/en-US/qb-dro names Group_Identifier "
-                "on 9 records, and the two objects react differently — both without an "
+                "Historical fresh-264 qb-dro loads referenced Group_Identifier "
+                "on 9 records (the current dataset no longer does). The two objects reacted differently — both without an "
                 "error, so the load reports success either way. Measured on a fresh 264 "
                 "org after a full prepare_rlm_org:"
             )
@@ -612,15 +617,12 @@ class ManageFulfillmentScopeCnfg(BaseTask):
         whether the tolerance fires. Reporting the disagreement instead turns a silent
         coin-flip into something an operator can act on.
         """
-        # Escape backslash first, then quote: reversing the order would double-escape
-        # the backslashes this very call introduces and terminate the literal early.
-        escaped = str(tag_title).replace("\\", "\\\\").replace("'", "\\'")
         records = self._data_query(
             access_token,
             instance_url,
             api_version,
             "SELECT ContextAttribute.DataType FROM ContextTag "
-            f"WHERE Title = '{escaped}'",
+            f"WHERE Title = {soql_quote(tag_title)}",
         )
         if not records:
             return ("missing", None)

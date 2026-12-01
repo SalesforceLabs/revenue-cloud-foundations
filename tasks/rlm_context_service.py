@@ -7,19 +7,33 @@ aligned with the Context Service Tooling API contracts.
 """
 import json
 import os
+import sys
 from abc import abstractmethod
 from typing import Any, Dict, List, Optional
 
 import requests
 
+# Import repo `tasks.*` before cumulusci: its project_config empties tasks.__path__, so a later `tasks.soql_utils` import fails.
+from tasks.soql_utils import option_flag, option_text, project_api_version, soql_quote
+
 from cumulusci.core.keychain import BaseProjectKeychain
+from cumulusci.tasks.salesforce import BaseSalesforceTask
 from cumulusci.tasks.sfdx import SFDXBaseTask
 from cumulusci.core.exceptions import TaskOptionsError
+
+# Bootstrap the repo's scripts/ dir onto sys.path so the toolkit's sibling-merge
+# helpers resolve when this task module is imported by CCI. Sharing them keeps
+# the two context-node-mappings PATCH paths from drifting.
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts"))
+from context_service._apply import (  # noqa: E402  (after the path bootstrap above)
+    _existing_node_mapping_children,
+    _merge_existing_attribute_mappings,
+)
 
 _REQUEST_TIMEOUT = 30  # seconds — prevents hangs on slow networks or CI
 
 
-class ManageContextDefinition(SFDXBaseTask):
+class ManageContextDefinition(SFDXBaseTask, BaseSalesforceTask):
     task_options = {
         "access_token": {
             "description": "The access token for the org. Defaults to the project default",
@@ -37,27 +51,27 @@ class ManageContextDefinition(SFDXBaseTask):
             "required": True,
         },
         "activate": {
-            "description": "If true, activate the context definition after updates.",
+            "description": "If true, activate the context definition after updates. Blank or unset falls back to the plan's activate field (false when absent); a list or a value that isn't true or false is refused.",
             "required": False,
         },
         "dry_run": {
-            "description": "If true, only logs intended API calls.",
+            "description": "If true, only logs intended API calls. Blank or unset is the default (false); a list or a value that isn't true or false is refused.",
             "required": False,
         },
         "deactivate_before": {
-            "description": "If true, deactivate context definition before updates.",
+            "description": "If true, deactivate context definition before updates. Blank or unset falls back to the plan's deactivateBefore field (false when absent); a list or a value that isn't true or false is refused.",
             "required": False,
         },
         "validate_only": {
-            "description": "If true, only validates the plan against the context definition.",
+            "description": "If true, only validates the plan against the context definition. Blank or unset is the default (false); a list or a value that isn't true or false is refused.",
             "required": False,
         },
         "translate_plan": {
-            "description": "If true, translate mappingRules into contextMappingUpdates.",
+            "description": "If true, translate mappingRules into contextMappingUpdates. Blank or unset is the default (true); a list or a value that isn't true or false is refused.",
             "required": False,
         },
         "verify": {
-            "description": "If true, log verification details after updates.",
+            "description": "If true, log verification details after updates. Blank or unset is the default (false); a list or a value that isn't true or false is refused.",
             "required": False,
         },
     }
@@ -84,9 +98,31 @@ class ManageContextDefinition(SFDXBaseTask):
         self.instance_url = self.options.get(
             "instance_url", self.org_config.instance_url
         )
-        self.api_version = self.project_config.project__package__api_version
+        self.api_version = project_api_version(self.project_config, TaskOptionsError)
+
+    # Task options, read through soql_utils.option_flag: None, blank or whitespace is the default,
+    # padded text is read, and a list or a value outside CumulusCI's vocabulary is refused by name.
+    # (It was `str(v).lower() in {"1", "true", "yes"}`: " true ", "on" and "y" read false.)
+    # Plan-file fields (create, activate, deactivateBefore, isTransient, isDefault) keep their own
+    # parsing: they are plan data, not task options.
+    def _flag(self, name: str, default: bool = False) -> bool:
+        return option_flag(self.options.get(name), name, TaskOptionsError, default)
+
+    def _flag_or_plan(self, name: str, plan_value: Any) -> bool:
+        """The task option when it is set (not None or blank); otherwise the plan's own value."""
+        if option_text(self.options.get(name), name, TaskOptionsError) is None:
+            return str(plan_value if plan_value is not None else "").lower() in {"1", "true", "yes"}
+        return self._flag(name)
+
+    def _validate_flags(self) -> None:
+        """Refuse a bad boolean option before the plan file is read or any request is made."""
+        for name, default in (("dry_run", False), ("validate_only", False), ("translate_plan", True), ("verify", False)):
+            self._flag(name, default)
+        for name in ("activate", "deactivate_before"):
+            self._flag_or_plan(name, None)
 
     def _run_task(self):
+        self._validate_flags()
         self._prep_runtime()
         plan_file = self.options.get("plan_file")
         if not plan_file or not os.path.isfile(plan_file):
@@ -116,6 +152,12 @@ class ManageContextDefinition(SFDXBaseTask):
         self._run_plan_for_context(plan)
 
     def _run_plan_for_context(self, plan: Dict[str, Any]):
+        # Every boolean option, before this context's first request.
+        dry_run = self._flag("dry_run")
+        validate_only = self._flag("validate_only")
+        activate = self._flag_or_plan("activate", plan.get("activate"))
+        verify = self._flag("verify")
+        deactivate_before = self._flag_or_plan("deactivate_before", plan.get("deactivateBefore", "false"))
         context_id = self.options.get("context_definition_id") or plan.get("contextDefinitionId")
         developer_name = self.options.get("developer_name") or plan.get("developerName")
         if not context_id:
@@ -123,8 +165,7 @@ class ManageContextDefinition(SFDXBaseTask):
                 raise TaskOptionsError("context_definition_id or developer_name is required")
             context_id = self._resolve_context_definition_id(developer_name)
             if not context_id:
-                create = str(plan.get("create", "false")).lower() in {"1", "true", "yes"}
-                validate_only = str(self.options.get("validate_only", "")).lower() in {"1", "true", "yes"}
+                create = str(plan.get("create", "false")).lower() in {"1", "true", "yes"}  # plan field
                 if create:
                     if validate_only:
                         # No existing definition to validate against — log and skip creation.
@@ -133,9 +174,6 @@ class ManageContextDefinition(SFDXBaseTask):
                             developer_name,
                         )
                         return
-                    dry_run = str(self.options.get("dry_run", "")).lower() in {"1", "true", "yes"}
-                    activate = str(self.options.get("activate", plan.get("activate", ""))).lower() in {"1", "true", "yes"}
-                    verify = str(self.options.get("verify", "")).lower() in {"1", "true", "yes"}
                     context_id = self._create_context_definition_record(plan, dry_run)
                     if not context_id and not dry_run:
                         raise TaskOptionsError(f"Failed to create context definition: {developer_name}")
@@ -146,18 +184,13 @@ class ManageContextDefinition(SFDXBaseTask):
 
         self.logger.info(f"Using ContextDefinitionId: {context_id}")
 
-        dry_run = str(self.options.get("dry_run", "")).lower() in {"1", "true", "yes"}
-        validate_only = str(self.options.get("validate_only", "")).lower() in {"1", "true", "yes"}
-        translate_plan = str(self.options.get("translate_plan", "true")).lower() in {"1", "true", "yes"}
-        activate = str(self.options.get("activate", plan.get("activate", ""))).lower() in {"1", "true", "yes"}
-        verify = str(self.options.get("verify", "")).lower() in {"1", "true", "yes"}
+        translate_plan = self._flag("translate_plan", True)
 
         self._validate_plan(context_id, plan)
         if validate_only:
             self.logger.info("Validation only; skipping API updates.")
             return
 
-        deactivate_before = str(self.options.get("deactivate_before", plan.get("deactivateBefore", "false"))).lower() in {"1", "true", "yes"}
         if deactivate_before and self._is_context_active(context_id):
             self._set_context_active(context_id, False, dry_run)
 
@@ -218,7 +251,7 @@ class ManageContextDefinition(SFDXBaseTask):
                     if translated:
                         resolved_updates = self._resolve_context_mapping_ids(detail, translated)
                         if resolved_updates:
-                            self._apply_context_mapping_updates(context_id, resolved_updates, dry_run)
+                            self._apply_context_mapping_updates(context_id, resolved_updates, dry_run, detail=detail)
                             detail = self._fetch_context_definition(context_id)
                 if traversal_rules:
                     self._apply_traversal_hydration(traversal_rules, detail, dry_run)
@@ -228,7 +261,7 @@ class ManageContextDefinition(SFDXBaseTask):
                 if translated:
                     resolved_updates = self._resolve_context_mapping_ids(detail, translated)
                     if resolved_updates:
-                        self._apply_context_mapping_updates(context_id, resolved_updates, dry_run)
+                        self._apply_context_mapping_updates(context_id, resolved_updates, dry_run, detail=detail)
                         detail = self._fetch_context_definition(context_id)
 
         if plan.get("contextMappingUpdates"):
@@ -241,7 +274,7 @@ class ManageContextDefinition(SFDXBaseTask):
         # contextMappings already handled above (before attributes) to ensure
         # mapping IDs are available for translate_plan mapping rules; skip here.
         if plan.get("contextMappingUpdates"):
-            self._apply_context_mapping_updates(context_id, plan["contextMappingUpdates"], dry_run)
+            self._apply_context_mapping_updates(context_id, plan["contextMappingUpdates"], dry_run, detail=detail)
         if plan.get("contextTagsByName"):
             resolved = self._resolve_tags_by_name(context_id, plan["contextTagsByName"])
             if resolved:
@@ -303,7 +336,7 @@ class ManageContextDefinition(SFDXBaseTask):
         → applies mapping rules → posts tags → activates.
         This ordering ensures IDs are available at each step.
         """
-        translate_plan = str(self.options.get("translate_plan", "true")).lower() in {"1", "true", "yes"}
+        translate_plan = self._flag("translate_plan", True)
 
         # 1. Create nodes. contextNodeDefinitions supports an optional 'parentNodeName' reference
         #    so parent nodes can be specified before child nodes in the list.
@@ -344,21 +377,21 @@ class ManageContextDefinition(SFDXBaseTask):
                 if translated:
                     resolved = self._resolve_context_mapping_ids(detail, translated)
                     if resolved:
-                        self._apply_context_mapping_updates(context_id, resolved, dry_run)
+                        self._apply_context_mapping_updates(context_id, resolved, dry_run, detail=detail)
                         detail = self._fetch_context_definition(context_id)
             if context_rules:
                 translated = self._translate_mapping_rules(context_rules, detail, developer_name=developer_name)
                 if translated:
                     resolved = self._resolve_context_mapping_ids(detail, translated)
                     if resolved:
-                        self._apply_context_mapping_updates(context_id, resolved, dry_run)
+                        self._apply_context_mapping_updates(context_id, resolved, dry_run, detail=detail)
                         detail = self._fetch_context_definition(context_id)
 
         # Also handle explicit contextMappingUpdates if specified.
         if plan.get("contextMappingUpdates"):
             resolved_updates = self._resolve_context_mapping_ids(detail, plan["contextMappingUpdates"])
             if resolved_updates:
-                self._apply_context_mapping_updates(context_id, resolved_updates, dry_run)
+                self._apply_context_mapping_updates(context_id, resolved_updates, dry_run, detail=detail)
 
         # 6. Post tags.
         if plan.get("contextTagsByName"):
@@ -641,12 +674,29 @@ class ManageContextDefinition(SFDXBaseTask):
             node_map = {**node_map, "attributeMappings": {"contextAttributeMappings": attribute_mappings}}
         return node_map
 
-    def _apply_context_mapping_updates(self, context_id: str, payload: Dict[str, Any], dry_run: bool):
+    def _apply_context_mapping_updates(
+        self,
+        context_id: str,
+        payload: Dict[str, Any],
+        dry_run: bool,
+        detail: Optional[Dict[str, Any]] = None,
+    ):
+        """Apply mapping updates; node mappings go to the context-node-mappings endpoint.
+
+        That endpoint's PATCH replaces a node mapping's whole
+        ``contextAttributeMappings`` list, so a sibling row the payload omits is
+        silently deleted (live-verified on v67.0; see
+        ``scripts/context_service/_apply.py``). Plans that share a node mapping
+        (e.g. PrmPricing, ConstraintEngineNodeStatus and Approvals on
+        SalesTransactionItem) would clobber each other. With ``detail`` supplied,
+        existing custom siblings not re-emitted are merged back into the PATCH.
+        """
         if not isinstance(payload, dict):
             return
         mappings = payload.get("contextMappings")
         if not isinstance(mappings, list):
             return
+        existing_children = _existing_node_mapping_children(detail)
 
         # Split mapping updates: node mappings handled via context-node-mappings endpoint.
         remaining = []
@@ -663,6 +713,9 @@ class ManageContextDefinition(SFDXBaseTask):
                     node_map = self._normalize_attribute_mappings(node_map)
                     if not isinstance(node_map, dict):
                         continue
+                    node_map = _merge_existing_attribute_mappings(
+                        node_map, existing_children, logger=self.logger.info
+                    )
                     normalized.append(node_map)
                 if normalized:
                     self.logger.info(
@@ -793,7 +846,7 @@ class ManageContextDefinition(SFDXBaseTask):
             # Query existing ContextAttributeMapping records for this attribute.
             soql = (
                 f"SELECT Id,CreatedDate FROM ContextAttributeMapping "
-                f"WHERE ContextInputAttributeName='{attr_name}' ORDER BY CreatedDate DESC"
+                f"WHERE ContextInputAttributeName={soql_quote(attr_name)} ORDER BY CreatedDate DESC"
             )
             q_url, headers = self._build_url_and_headers("query")
             resp = self._make_request("get", q_url, headers=headers, params={"q": soql}, dry_run=False)
@@ -833,7 +886,7 @@ class ManageContextDefinition(SFDXBaseTask):
             # is created, so check even for newly created mappings.
             hd_soql = (
                 f"SELECT Id FROM ContextAttrHydrationDetail "
-                f"WHERE ContextAttributeMappingId='{keeper_id}'"
+                f"WHERE ContextAttributeMappingId={soql_quote(keeper_id)}"
             )
             hd_resp = self._make_request("get", q_url, headers=headers, params={"q": hd_soql}, dry_run=False)
             if (hd_resp or {}).get("records"):
@@ -1401,7 +1454,7 @@ class ManageContextDefinition(SFDXBaseTask):
                             f"Attribute mapping exists for {mapping_name} -> {node_name}.{attr_name} "
                             f"but MappedContextDefinition is not set; updating via sObject API."
                         )
-                        dry_run = str(self.options.get("dry_run", "")).lower() in {"1", "true", "yes"}
+                        dry_run = self._flag("dry_run")
                         self._set_mapped_context_definition(node_mapping_id, mapped_ctx_def_name, dry_run=dry_run)
                     continue
                 if attr_mapping_id and requested_input and requested_input != existing_input_name:

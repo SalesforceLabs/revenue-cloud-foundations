@@ -2,20 +2,23 @@
 
 SFDMU data plan for QuantumBit (QB) rate cards, rate card entries, and tiered rate adjustments. Defines the pricing rates used by the usage rating engine to calculate charges for QB products.
 
-> **SFDMU 5.6.4+ floor.** RateCardEntry and RateAdjustmentByTier use `Insert` + `deleteOldData: true`, and PriceBookRateCard uses `Upsert` + `deleteOldData: true` — pre-5.6.4 workarounds for relationship-traversal externalId matching (multi-hop traversal keys produced invalid Upsert SOQL; all-traversal composite keys never matched target records). Those bugs are **fixed at/below the 5.6.4 floor**; the shipped plan keeps the workarounds deliberately. Restoring plain `Upsert` / dropping `deleteOldData` is the gated `sfdmu-v5-optimization` initiative — do not flip operations without live verification and explicit approval.
+> **Reload-safe.** Nothing is deleted: every object matches on its externalId, and a reload into a built org changes nothing. RateCardEntry and RateAdjustmentByTier moved from `Insert` + `deleteOldData` to `Upsert`, and PriceBookRateCard dropped `deleteOldData` (owner-approved, 2026-11-02). RateCardEntry loads in two passes so Status is never sent to an Active entry, and `prepare_rating` no longer runs `delete_qb_rates_data` first.
 
 ## CCI Integration
 
 ### Flow: `prepare_rating`
 
-This plan is executed as **step 3** of the `prepare_rating` flow (when `rating=true`, `rates=true`, `qb=true`, and `refresh=false`).
+This plan is executed as **step 5** of the `prepare_rating` flow (when `rating=true`, `rates=true`, `qb=true`, and `refresh=false`).
 
 | Step | Task                     | Description                                        |
 |------|--------------------------|----------------------------------------------------|
 | 1    | `insert_qb_rating_data`  | Runs the qb-rating SFDMU plan (prerequisite)       |
-| 3    | `insert_qb_rates_data`   | **Runs this plan** (single pass — all objects)     |
-| 5    | `activate_rating_records`| Runs `activateRatingRecords.apex`                  |
-| 6    | `activate_rates`         | Runs `activateRateCardEntries.apex`                |
+| 2    | `insert_qb_rating_entitlements_data` | Runs the qb-rating-entitlements plan (policies and grants) |
+| 5    | `insert_qb_rates_data`   | **Runs this plan** (two passes)                    |
+| 7    | `activate_rating_records`| Runs `activateRatingRecords.apex`                  |
+| 8    | `activate_rates`         | Activates Draft RateCardEntry records (REST)       |
+
+`delete_qb_rates_data` (`deleteQbRatesData.apex`: deactivates Active entries, then deletes RCE, RABT, PBRC and RateCard) is a manual full teardown; no flow runs it.
 
 ### Task Definition
 
@@ -28,16 +31,21 @@ insert_qb_rates_data:
 
 ## Data Plan Overview
 
-The plan uses a **single SFDMU pass** followed by **Apex activation**:
+The plan uses **two SFDMU passes** followed by **activation**:
 
 ```
-SFDMU (single pass)                          Apex Activation
-──────────────────────────────               ─────────────────
-RateCard, RateCardEntry (Draft),         ->  activate_rates
-PriceBookRateCard, RateAdjustmentByTier      (RateCardEntry -> Active)
+Pass 1 (Upsert)                              Pass 2 (Update)                 Activation
+──────────────────────────────               ─────────────────────           ─────────────────
+Product2 (Update), RateCard,             ->  RateCardEntry, no Status    ->  activate_rates
+PriceBookRateCard, RateCardEntry             (Product2, RateCard             (Draft RateCardEntry
+(skip existing; new rows Draft),              Readonly)                       -> Active)
+RateAdjustmentByTier
 ```
 
-**Key constraint:** RateAdjustmentByTier (RABT) must be inserted while its parent RateCardEntry is in `Draft` status. SFDMU processes objects in dependency order within the single pass, so RABT is inserted before any activation occurs.
+- **Pass 1** upserts every object. RateCardEntry carries `skipExistingRecords: true`: a missing entry is inserted as `Draft` (the CSV's Status), and an existing one is never touched, so Status is never sent to an Active entry.
+- **Pass 2** updates RateCardEntry from `objectset_source/object-set-2/RateCardEntry.csv`, which has no Status column. Product2 and RateCard are declared `Readonly` so the entry's lookups resolve instead of being sent as null.
+- **Key constraint:** RateAdjustmentByTier (RABT) must be inserted while its parent RateCardEntry is `Draft`. Pass 1 inserts both before activation.
+- **Platform locks on Active rate data** (live-verified 2026-11-02): an Active entry accepts only a Status change ("Edit Restricted. Update the status field only…"), and an RABT under an Active entry can't be edited. A correction to either is rejected and fails the load; it needs a new Draft entry, or a deactivate, edit and reactivate cycle. Pass 2 therefore only corrects Draft entries, and RateCard/PriceBookRateCard corrections land at any time.
 
 ### Objects
 
@@ -45,11 +53,11 @@ PriceBookRateCard, RateAdjustmentByTier      (RateCardEntry -> Active)
 |---|----------------------|-----------|--------------------------------------------------------------------------------------|---------|
 | 1 | Product2             | Update    | `StockKeepingUnit`                                                                   | 10       |
 | 2 | RateCard             | Upsert    | `Name;Type`                                                                          | 3       |
-| 3 | PriceBookRateCard    | Upsert (+deleteOldData) | `PriceBook.Name;RateCard.Name;RateCardType`                                          | 2       |
-| 4 | RateCardEntry        | Insert (+deleteOldData) | `Product.StockKeepingUnit;RateCard.Name;UsageResource.Code;RateUnitOfMeasure.UnitCode` | 126    |
-| 5 | RateAdjustmentByTier | Insert (+deleteOldData) | `Product.StockKeepingUnit;RateCardEntry.RateCard.Name;RateUnitOfMeasure.UnitCode;UsageResource.Code;LowerBound;UpperBound` | 128 |
+| 3 | PriceBookRateCard    | Upsert    | `PriceBook.Name;RateCard.Name;RateCardType`                                          | 2       |
+| 4 | RateCardEntry        | Upsert (skip existing); pass 2 Update | `Product.StockKeepingUnit;RateCard.Name;UsageResource.Code;RateUnitOfMeasure.UnitCode` | 126    |
+| 5 | RateAdjustmentByTier | Upsert    | `Product.StockKeepingUnit;RateCardEntry.RateCard.Name;RateUnitOfMeasure.UnitCode;UsageResource.Code;LowerBound;UpperBound` | 128 |
 
-**Note:** Product2 is an `Update` operation — it only sets `UsageModelType` on existing products (created by qb-pcm). RateCardEntry records are inserted in `Draft` status. RateAdjustmentByTier keys on `RateCardEntry.RateCard.Name` (traversing the parent RateCardEntry to its RateCard's portable `Name`) instead of `RateCardEntry.Name` (auto-numbered), with a separate `RateCardEntry.$$...` column in the CSV for parent RCE lookup resolution.
+**Note:** Product2 is an `Update` operation — it only sets `UsageModelType` on existing products (created by qb-pcm). RateCardEntry records are inserted in `Draft` status. RateAdjustmentByTier keys on `RateCardEntry.RateCard.Name` (traversing the parent RateCardEntry to its RateCard's portable `Name`) instead of `RateCardEntry.Name` (auto-numbered), with a separate `RateCardEntry.$$...` column in the CSV for parent RCE lookup resolution. Its `$$` key omits empty parts, as SFDMU does on the target: a row with a blank `UpperBound` keys as `...;0`, not `...;0;`, or it would never match and Upsert would insert a duplicate.
 
 ### Lookup Reference CSVs
 
@@ -76,26 +84,28 @@ using the old values with no error anywhere.
 After reloading this plan by itself, run:
 
 ```bash
-cci task run refresh_dt_rating
-cci task run refresh_dt_rating_discovery
+cci task run refresh_dt_rating --org <cci_alias>
+cci task run refresh_dt_rating_discovery --org <cci_alias>
 ```
 
-Note these tasks take **no `--org` flag** (like `activate_rates`, they are plain
-`BaseTask`s without `salesforce_task = True`) — they run against the CCI *default*
-org, so set the default org before running them.
+These tasks (like `activate_rates`) accept `--org`; without it they run against the
+CCI *default* org.
 
 Two more ordering rules for an ad-hoc reload:
 
-1. **Reset the accounts first.** `AssetRateCardEntry` records reference the active
-   `RateCardEntry` rows, so the load cannot delete them and instead inserts a
-   second, `Draft` copy of every entry — leaving duplicate Draft + Active pairs
-   with different rates.
-2. **Activate after loading** (`cci task run activate_rates`); entries load as
+1. **A changed rate on an Active entry doesn't load.** The platform allows only a
+   Status change on an Active entry, so the row is rejected and the load fails.
+   Add the new rate as a new Draft entry, or deactivate, edit and reactivate.
+2. **Activate after loading** (`cci task run activate_rates`); new entries load as
    `Draft` and a Draft entry is invisible to rating.
 
 ## Apex Activation Script
 
 **File:** `scripts/apex/activateRateCardEntries.apex`
+
+Legacy, kept for reference: this Apex DML on `RateCardEntry.Status` failed with
+UNKNOWN_EXCEPTION on Release 262, so the flow activates with `activate_rates`, a REST task
+(`tasks/rlm_activate_rates.py`; see its docstring). No flow runs this script; don't rely on it.
 
 Simple activation — queries all `RateCardEntry` records with `Status != 'Active'` and sets them to `Active`:
 
@@ -115,7 +125,7 @@ The script is **idempotent** — re-running on already-activated entries is a sa
 
 | Name            | Type      | Effective From | Description                          |
 |-----------------|-----------|----------------|--------------------------------------|
-| Attribute Rate  | Attribute | 2024-12-01     | Attribute-based rate card             |
+| Attribute Rate  | Attribute | 2023-01-01     | Attribute-based rate card             |
 | Base Rate Card  | Base      | 2023-01-01     | Flat per-unit base rates              |
 | Tier Rate Card  | Tier      | 2023-01-01     | Volume tier-based rate adjustments    |
 
@@ -123,8 +133,8 @@ The script is **idempotent** — re-running on already-activated entries is a sa
 
 | Price Book           | Rate Card       | Type |
 |----------------------|-----------------|------|
-| Standard Price Book  | Base Rate Card  | —    |
-| Standard Price Book  | Tier Rate Card  | —    |
+| Standard Price Book  | Base Rate Card  | Base |
+| Standard Price Book  | Tier Rate Card  | Tier |
 
 ## Multicurrency: the rate's currency is its `RateUnitOfMeasure`
 
@@ -139,11 +149,11 @@ runtime conversion from the USD entry. Each currency therefore needs:
 
 | Denomination | Entries | Per currency? |
 |--------------|---------|---------------|
-| Currency (`RateUnitOfMeasure` = USD/GBP/EUR/AUD/CAD/CHF/JPY) | 15 per currency — 6 Base + 9 Tier | **Yes** — 15 × 7 = 105 |
-| Token (`RateUnitOfMeasure` = `TOKEN-UOM`) | 11 | **No** — token-denominated rates are in tokens, not money |
+| Currency (`RateUnitOfMeasure` = USD/GBP/EUR/AUD/CAD/CHF/JPY) | 16 per currency — 6 Base + 10 Tier | **Yes** — 16 × 7 = 112 |
+| Token (`RateUnitOfMeasure` = `TOKEN-UOM`) | 14 | **No** — token-denominated rates are in tokens, not money |
 
-That is the 116 total. `RateAdjustmentByTier` follows its parent entry: 15 currency-denominated
-rows × 7 = 105, plus 13 token-denominated = 118.
+That is the 126 total. `RateAdjustmentByTier` follows its parent entry: 112
+currency-denominated rows plus 16 token-denominated = 128.
 
 **Generated by `scripts/expand_currency_rates_data.py`** (dry-run by default; `--apply` to write):
 
@@ -188,8 +198,8 @@ that allowlist as a conscious, documented choice.
 | QB-DB            | UR-DATASTORAGE  | USD      | $10.00   |
 | QB-DB            | UR-DATAXFR      | USD      | $0.10    |
 | QB-DB-TOKEN      | QB-TOKEN        | USD      | $0.50    |
-| QB-DB-TOKEN      | UR-CPUTIME      | TOKEN-UOM| 5 tokens |
-| QB-DB-TOKEN      | UR-DATASTORAGE  | TOKEN-UOM| 10 tokens|
+| QB-DB-TOKEN      | UR-CPUTIME-TKN     | TOKEN-UOM| 5 tokens |
+| QB-DB-TOKEN      | UR-DATASTORAGE-TKN | TOKEN-UOM| 10 tokens|
 | QB-TOKENS-PACK   | QB-TOKEN        | USD      | $0.33    |
 | QB-DAT-THPT      | UR-DATAXFR      | USD      | $0.10    |
 
@@ -200,8 +210,9 @@ that allowlist as a conscious, documented choice.
 | QB-DB            | UR-CPUTIME      | USD       | Term Annual   |
 | QB-DB            | UR-DATASTORAGE  | USD       | Term Annual   |
 | QB-CMT-TKN-EACH | QB-TOKEN        | TOKEN-UOM | Term Annual   |
-| QB-CMT-TKN-EACH | UR-CPUTIME      | TOKEN-UOM | Term Annual   |
-| QB-CMT-TKN-EACH | UR-DATASTORAGE  | TOKEN-UOM | Term Annual   |
+| QB-CMT-TKN-EACH | QB-TOKEN        | USD       | Term Annual   |
+| QB-CMT-TKN-EACH | UR-CPUTIME-TKN     | TOKEN-UOM | Term Annual   |
+| QB-CMT-TKN-EACH | UR-DATASTORAGE-TKN | TOKEN-UOM | Term Annual   |
 | QB-CMT-TKN-FLAT | QB-TOKEN        | TOKEN-UOM | Term Annual   |
 | QB-CMT-TKN-FLAT | QB-TOKEN        | USD       | Term Annual   |
 | QB-CMT-TKN-FLAT | UR-CPUTIME-TKN     | TOKEN-UOM | Term Annual   |
@@ -229,33 +240,34 @@ that allowlist as a conscious, documented choice.
 
 | Lower Bound | Upper Bound | Type     | Value    |
 |-------------|-------------|----------|----------|
-| 1           | 100         | Override | $0.004   |
-| 100         | 200         | Override | $0.0045  |
-| 200         | 300         | Override | $0.005   |
-| 300         | 999999999   | Override | $0.006   |
+| 1           | 1000        | Override | $0.004   |
+| 1000        | 3000        | Override | $0.0045  |
+| 3000        | 6000        | Override | $0.005   |
+| 6000        | 999999999   | Override | $0.006   |
 
 ### QB-DB — Data Storage (mixed tiers, USD/TB)
 
 | Lower Bound | Upper Bound | Type       | Value   |
 |-------------|-------------|------------|---------|
-| 1           | 100         | Percentage | 0%      |
-| 100         | 500         | Override   | $12.50  |
-| 500         | 5000        | Override   | $15.00  |
-| 5000        | 999999999   | Override   | $18.00  |
+| 1           | 10          | Percentage | 0%      |
+| 10          | 25          | Override   | $12.50  |
+| 25          | 100         | Override   | $15.00  |
+| 100         | 999999999   | Override   | $18.00  |
 
 ### QB-CMT-TKN-EACH (Percentage tiers per resource)
 
-| Resource        | Adjustment |
-|-----------------|------------|
-| UR-CPUTIME      | 5%         |
-| UR-DATASTORAGE  | 4%         |
-| QB-TOKEN        | 6%         |
+| Resource           | Adjustment |
+|--------------------|------------|
+| UR-CPUTIME-TKN     | 5%         |
+| UR-DATASTORAGE-TKN | 4%         |
+| QB-TOKEN           | 6%         |
+| QB-TOKEN (USD)     | 0%         |
 
 ### QB-CMT-TKN-FLAT (Flat percentage on the token-backed **usage** resources)
 
 Same placement rule as QB-CMT-TKN-TIER below — the discount sits on the `Category=Usage` resources (where consumption is rated), and the `Category=Token` aggregate stays neutral. FLAT differs from TIER only in shape: **one** unbounded tier per resource instead of volume bands.
 
-| Resource (TOKEN-UOM) | Lower Bound | Upper Bound | Adjustment |
+| Resource (TOKEN-UOM unless noted) | Lower Bound | Upper Bound | Adjustment |
 |----------------------|-------------|-------------|------------|
 | UR-CPUTIME-TKN       | 0           | (unlimited) | 10%        |
 | UR-DATASTORAGE-TKN   | 0           | (unlimited) | 10%        |
@@ -266,15 +278,25 @@ Same placement rule as QB-CMT-TKN-TIER below — the discount sits on the `Categ
 
 The 3 volume tiers apply per usage resource (`UR-CPUTIME-TKN`, `UR-DATASTORAGE-TKN`), **not** the token resource — the platform allows only **one** RateAdjustmentByTier per `Category=Token` resource (`QB-TOKEN`), so `QB-TOKEN` carries a single 0% tier and the tiering lives on the Usage-category resources (which is where the token-commit model applies per-resource discounts).
 
-| Resource (TOKEN-UOM) | Lower Bound | Upper Bound | Adjustment |
+| Resource (TOKEN-UOM unless noted) | Lower Bound | Upper Bound | Adjustment |
 |----------------------|-------------|-------------|------------|
-| UR-CPUTIME-TKN       | 0           | 1000        | 10%        |
-| UR-CPUTIME-TKN       | 1000        | 5000        | 20%        |
-| UR-CPUTIME-TKN       | 5000        | (unlimited) | 30%        |
-| UR-DATASTORAGE-TKN   | 0           | 1000        | 10%        |
-| UR-DATASTORAGE-TKN   | 1000        | 5000        | 20%        |
-| UR-DATASTORAGE-TKN   | 5000        | (unlimited) | 30%        |
-| QB-TOKEN             | 0           | —           | 0%         |
+| UR-CPUTIME-TKN       | 0           | 10000       | 10%        |
+| UR-CPUTIME-TKN       | 10000       | 25000       | 20%        |
+| UR-CPUTIME-TKN       | 25000       | (unlimited) | 30%        |
+| UR-DATASTORAGE-TKN   | 0           | 10000       | 10%        |
+| UR-DATASTORAGE-TKN   | 10000       | 25000       | 20%        |
+| UR-DATASTORAGE-TKN   | 25000       | (unlimited) | 30%        |
+| QB-TOKEN             | 0           | (unlimited) | 0% (neutral) |
+| QB-TOKEN (USD)       | 0           | (unlimited) | 0% (neutral) |
+
+### QB-CMT-TKN-BND (same tiers as QB-CMT-TKN-FLAT)
+
+| Resource (TOKEN-UOM unless noted) | Lower Bound | Upper Bound | Adjustment |
+|----------------------|-------------|-------------|------------|
+| UR-CPUTIME-TKN       | 0           | (unlimited) | 10%        |
+| UR-DATASTORAGE-TKN   | 0           | (unlimited) | 10%        |
+| QB-TOKEN             | 0           | (unlimited) | 0% (neutral) |
+| QB-TOKEN (USD)       | 0           | (unlimited) | 0% (neutral) |
 
 ### Commitment Products (Percentage tiers)
 
@@ -311,7 +333,7 @@ cci flow run run_qb_extracts --org <org>
 
 To run the idempotency test for this plan: `cci task run test_qb_rates_idempotency --org <org>`. To run all QB idempotency tests: `cci flow run run_qb_idempotency_tests --org <org>`. Tasks are in the **Data Management - Extract** and **Data Management - Idempotency** groups.
 
-**When duplicates exist:** If the org has duplicate rates records from previous runs, run `cci task run delete_qb_rates_data --org <org>` first to clear them, then run the idempotency test or data load.
+**When duplicates exist** (left by a load from before the Upsert change): run `cci task run delete_qb_rates_data --org <org>` to clear every rates record, then reload. It fails while `AssetRateCardEntry` records reference the entries.
 
 ### Post-Processing
 
@@ -331,22 +353,24 @@ The SOQL queries in `export.json` include relationship traversal fields (e.g., `
 
 ```
 qb-rates/
-├── export.json                # SFDMU data plan (single pass)
+├── export.json                # SFDMU data plan (two passes)
 ├── README.md                  # This file
 │
 │  Source CSVs (data to load)
 ├── Product2.csv               # 10 records (Update UsageModelType only)
 ├── RateCard.csv               # 3 records
 ├── PriceBookRateCard.csv      # 2 records
-├── RateCardEntry.csv          # 126 records (Draft status — 15 per currency x 7 + 11 token-denominated)
+├── RateCardEntry.csv          # 126 records (Draft; 16 per currency x 7 + 14 token)
 ├── RateAdjustmentByTier.csv   # 128 records
+├── objectset_source/object-set-2/
+│   └── RateCardEntry.csv      # 126 records (pass 2: no Status)
 │
 │  Lookup Reference CSVs (for SFDMU resolution)
 ├── Pricebook2.csv             # Standard Price Book
 ├── ProductSellingModel.csv    # One-Time, Term Annual
 ├── UnitOfMeasure.csv          # Token, USD, Minutes, TB
 ├── UnitOfMeasureClass.csv     # Token, Currency, Time, Data Volume
-├── UsageResource.csv          # QB-TOKEN, UR-CPUTIME, UR-DATASTORAGE
+├── UsageResource.csv          # 7 usage resources (lookup)
 │
 │  SFDMU Runtime (gitignored)
 ├── source/                    # SFDMU-generated source snapshots
@@ -357,80 +381,71 @@ qb-rates/
 
 This plan depends on the following having been loaded first:
 
-- **qb-pcm** — Product2 records, UnitOfMeasure, UnitOfMeasureClass, ProductSellingModel, Pricebook2
-- **qb-rating** — UsageResource (with categories and token references), ProductUsageResource (PUR associations required for rate card entry context)
+- **qb-pcm** — Product2 records, UnitOfMeasure (base units, Tokens and USD),
+  UnitOfMeasureClass, ProductSellingModel
+- **qb-pricing** — Pricebook2 (the Standard Price Book)
+- **qb-rating** — the non-USD currency UnitOfMeasure records (GBP, EUR, AUD, CAD, CHF,
+  JPY), UsageResource (with categories and token references), ProductUsageResource (PUR
+  associations required for rate card entry context)
+
+### Cross-Object Dependencies
+
+| Lookup Target        | Source                                        | Status      |
+|----------------------|-----------------------------------------------|-------------|
+| Product2             | qb-pcm                                        | Update only |
+| UnitOfMeasure        | qb-pcm; qb-rating (non-USD currencies)        | Lookup CSV  |
+| UnitOfMeasureClass   | qb-pcm                                        | Lookup CSV  |
+| ProductSellingModel  | qb-pcm                                        | Lookup CSV  |
+| UsageResource        | qb-rating                                     | Lookup CSV  |
+| Pricebook2           | qb-pricing                                    | Lookup CSV  |
+| RateCard             | This plan                                     | Upsert      |
+| RateCardEntry        | This plan                                     | Upsert, then Update |
+| RateAdjustmentByTier | This plan                                     | Upsert      |
+| PriceBookRateCard    | This plan                                     | Upsert      |
 
 ## Idempotency
 
 > **SFDMU v5 Required.** All externalId definitions and CSV formats are optimized for SFDMU v5.
 
 - **RateCard** uses `Upsert` with `Name;Type` composite key — matches correctly on re-run.
-- **PriceBookRateCard**, **RateCardEntry**, **RateAdjustmentByTier** use `deleteOldData: true` for idempotency. Before the 5.6.4 floor, SFDMU v5 could not match these objects' auto-number Names / all-relationship externalIds against existing target records; those traversal-match bugs are **fixed on the 5.6.4+ floor**, but the shipped plan retains delete-and-reinsert (functional idempotency with stable counts) pending the gated `sfdmu-v5-optimization` migration (see the floor note at the top).
+- **PriceBookRateCard**, **RateCardEntry**, **RateAdjustmentByTier** use `Upsert` on their traversal composite keys, which match on the 5.6.4+ floor. Live-verified 2026-11-02 (SFDMU 5.8.0, 264): two reloads and a full `prepare_rating` on a built org gave 0 diff with the same record Ids; a fresh load after `delete_qb_rates_data`, then `activate_rates`, then a reload, also gave 0 diff; `test_qb_rates_idempotency` passes.
 - **Product2** uses `Update` by `StockKeepingUnit`, so only existing products are modified.
 
-**Key requirement (SFDMU v5):** Objects with multi-component composite `externalId` definitions require a `$$` column in the source CSV for SFDMU to correctly match records during Upsert. The column name uses `$` between field names (e.g., `$$Field1$Field2`), and values use `;` between component values. Without this column, pre-5.6.4 SFDMU inserted duplicates on re-runs. For objects where a `$$` column cannot be used (e.g., auto-number `Name` fields with all-relationship externalIds), the shipped plan uses `deleteOldData: true` for functional idempotency — a pre-5.6.4 workaround retained pending the gated migration; on the 5.6.4+ floor new plans use `Upsert`. See [Composite Key Optimizations](../../../../../docs/references/sfdmu-composite-key-optimizations.md) for the full v5 migration guide.
+**Key requirement (SFDMU v5):** Objects with multi-component composite `externalId` definitions require a `$$` column in the source CSV for SFDMU to correctly match records during Upsert. The column name uses `$` between field names (e.g., `$$Field1$Field2`), and values use `;` between component values. Without this column, pre-5.6.4 SFDMU inserted duplicates on re-runs. A `$$` value omits empty parts, the way SFDMU builds the target key. See [Composite Key Optimizations](../../../../../docs/references/sfdmu-composite-key-optimizations.md) for the full v5 migration guide.
 
-## 260 Schema Analysis (Confirmed via Org Describe)
+## Schema Notes
 
-Schema was queried against a 260 scratch org. Findings below.
+Checked against the 264 org describe (`scripts/erd/schema_diff/264-schema.json`). Field existence, required fields and picklists are re-checked by `python scripts/audit_data_plans.py audit`; this section records only what that audit does not.
 
-### Polymorphic Fields
+- **Polymorphic fields:** none other than the standard `OwnerId` (`Group`, `User`), which the plan does not load [Repo: scripts/erd/schema_diff/264-schema.json]. Every other reference field on the plan's objects is a single-target lookup.
+- **Self-referencing fields:** none [Repo: scripts/erd/schema_diff/264-schema.json].
 
-**None found.** All reference fields on rate objects are single-target lookups.
+### RateCard has no Status
 
-### Self-Referencing Fields
+`RateCard` has no `Status` field, so its query and `RateCard.csv` carry none. `RateCardEntry` does have `Status`; the two objects are easy to confuse. The query is:
 
-**None found.**
-
-### Schema Concerns
-
-**`RateCard.Status` — RESOLVED.**
-
-The `RateCard` SOQL query no longer includes `Status` (the field does not exist on `RateCard` in 260). The current query is:
 ```sql
 SELECT Description, EffectiveFrom, EffectiveTo, Name, Type FROM RateCard
 ```
 
-The 260 schema describe for `RateCard` returns only:
+Besides the five loaded fields, the only other updateable field on `RateCard` is `OwnerId`, which the plan does not load [Repo: scripts/erd/schema_diff/264-schema.json].
 
-| Field          | Type     | Updateable | In Current SOQL? |
-|----------------|----------|------------|-------------------|
-| `Name`         | STRING   | Yes        | Yes               |
-| `Description`  | STRING   | Yes        | Yes               |
-| `Type`         | PICKLIST | Yes        | Yes               |
-| `EffectiveFrom`| DATETIME | Yes        | Yes               |
-| `EffectiveTo`  | DATETIME | Yes        | Yes               |
+### RateCardEntry: read-only fields
 
-`Status` has been removed from the query and `RateCard.csv` has no `Status` column.
-
-**Note:** `RateCardEntry` *does* have a `Status` field (confirmed in schema), so the prior confusion was between the two objects.
-
-### Field Coverage Audit
-
-| Object               | Status | Notes                                                    |
-|----------------------|--------|----------------------------------------------------------|
-| Product2             | ✅     | Update only (UsageModelType) — correct                   |
-| RateCard             | ✅     | `Status` removed from SOQL/CSV (not a 260 field) — correct |
-| PriceBookRateCard    | ✅     | All fields present (Name auto-generated, read-only)      |
-| RateCardEntry        | ✅     | All fields present including Status, RateNegotiation     |
-| RateAdjustmentByTier | ✅     | All updateable fields present (4: AdjType, AdjValue, LB, UB) |
-
-### RateCardEntry — Read-Only Field Analysis
-
-RateCardEntry SOQL includes several fields that are **read-only** (`updateable=false`) in the schema:
+The `RateCardEntry` query includes four fields that are not updateable:
 
 | Field                         | Updateable | Notes                                        |
 |-------------------------------|------------|----------------------------------------------|
 | `DefaultUnitOfMeasureClassId` | No         | Auto-populated from UsageResource             |
 | `DefaultUnitOfMeasureId`      | No         | Auto-populated from UsageResource             |
 | `RateUnitOfMeasureClassId`    | No         | Auto-populated from RateUnitOfMeasure         |
-| `UsageProductId`              | No         | Auto-populated                                |
+| `RateCardId`                  | No         | Set at insert (createable, not updateable)    |
 
-These read-only fields are correctly included in the SOQL for **extraction** purposes (they produce meaningful values in exported CSVs) but SFDMU will skip them during Upsert/Update operations.
+They stay in the query for **extraction** (they give meaningful values in exported CSVs); SFDMU is expected to skip them on Upsert/Update [inferred] [Open: check the SFDMU log of a `prepare_rating` or qb-rates load for these fields].
 
-### RateAdjustmentByTier — Read-Only Field Analysis
+### RateAdjustmentByTier: read-only fields
 
-Most RABT fields are **read-only** — auto-populated from the parent RateCardEntry:
+Most `RateAdjustmentByTier` fields are not updateable; they are auto-populated from the parent `RateCardEntry`:
 
 | Field                  | Updateable | Notes                                        |
 |------------------------|------------|----------------------------------------------|
@@ -445,20 +460,7 @@ Most RABT fields are **read-only** — auto-populated from the parent RateCardEn
 | `RateUnitOfMeasureName`| No         | Auto-populated                                |
 | `ProductSellingModelId`| No         | Auto-populated from parent RCE               |
 
-Only 4 fields are updateable: `AdjustmentType`, `AdjustmentValue`, `LowerBound`, `UpperBound`. All are in the current SOQL.
-
-### Cross-Object Dependencies
-
-| Lookup Target        | Source       | Status     |
-|----------------------|--------------|------------|
-| Product2             | qb-pcm       | Update only|
-| UnitOfMeasure        | qb-pcm       | Lookup CSV |
-| UnitOfMeasureClass   | qb-pcm       | Lookup CSV |
-| ProductSellingModel  | qb-pcm       | Lookup CSV |
-| UsageResource        | qb-rating    | Lookup CSV |
-| Pricebook2           | qb-pricing   | Lookup CSV |
-| RateCard             | This plan    | Upsert     |
-| RateCardEntry        | This plan    | Insert (+deleteOldData) |
+Only four fields are updateable: `AdjustmentType`, `AdjustmentValue`, `LowerBound`, `UpperBound`. All are in the query.
 
 ## External ID / Composite Key Analysis (Confirmed via Org Describe)
 

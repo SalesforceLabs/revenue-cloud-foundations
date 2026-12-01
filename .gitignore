@@ -46,20 +46,18 @@ $RECYCLE.BIN/
 
 # Python Salesforce Functions
 **/__pycache__/
-**/.venv/
-**/venv/
+**/.venv
+**/venv
 
 .vscode
 .husky
 .eslintignore
 
-jest.config.js
 
 
 
 **/.eslintrc.json
 sfdmu/logs
-package-lock.json
 
 #sfdmu
 datasets/**/source/**
@@ -111,14 +109,17 @@ agents256*/**
 unpackaged/*bak/**
 # Demo data generator runtime manifests (one per run; not source)
 scripts/txn_data_harness/out/
-# Cross-repo skill manifest, shared slash commands and skill links are tracked;
-# everything else under .claude/ (settings.local.json, worktrees/, launch.json)
-# stays local. Pattern is .claude/* (not .claude/) so the negations below work —
-# git refuses to re-include a file whose parent directory itself is ignored.
+# Cross-repo skill manifest, shared slash commands, skill links, shared settings
+# and hooks are tracked; everything else under .claude/ (settings.local.json,
+# worktrees/, launch.json) stays local. Pattern is .claude/* (not .claude/) so the
+# negations below work — git refuses to re-include a file whose parent directory
+# itself is ignored.
 .claude/*
 !.claude/skill-manifest.yml
 !.claude/commands/
 !.claude/skills/
+!.claude/settings.json
+!.claude/hooks/
 datasets/sfdmu/reconcile/**
 datasets/sfdmu/extractions/**
 # Raw, unmodified org metadata/data extractions for drift comparison (never committed)
@@ -139,6 +140,7 @@ docs/erds/erd-data.json.bak*
 # these intermediates are local-only artifacts.
 docs/erds/orphan-candidates*.md
 unpackaged/post_ux/drift_report.json
+unpackaged/post_ux/retrieve_scope.json
 tmp-metadata/
 .cursor/plans/**
 retrieved_rlm_bundle/
@@ -162,11 +164,18 @@ docs/salesforce/*/salesforce-release-notes-*.pdf
 # Internal AI-agent / core-investigation artifacts (core-code Q&A, platform-bug writeups,
 # design plans, research notes). Local only — they reference internal Salesforce core and
 # MUST NOT ship to the customer/partner Salesforce Labs mirror. Keep them uncommitted.
-.agents/artifacts/
+# The private clone at .agents/artifacts, a directory or a symlink to one (no trailing slash, which
+# would match directories only), and every sibling or case-variant copy of it at any depth
+# (artifacts.old, Artifacts, …): a copy of private content must never be staged by accident.
+**/.[aA][gG][eE][nN][tT][sS]/[aA][rR][tT][iI][fF][aA][cC][tT][sS]*
 docs/analysis/*-core-code-*.md
 
 # Build harness artifacts
 .harness/
+
+# Agent loop run folders, builder worktrees and the kill switch (.loop/STOP);
+# see .claude/hooks/
+.loop/
 scripts/build_harness/tui/settings.local.json
 .rescan_tmp/
 
@@ -175,3 +184,19 @@ scripts/build_harness/tui/settings.local.json
 # these AiEvaluationDefinition metadata files into the default package dir on
 # each run (force-overwritten); they should never be committed.
 force-app/main/default/aiEvaluationDefinitions/
+
+# Per-workstation overrides that .envrc loads as dotenv (machine-specific paths).
+.env.local
+
+# MCP connector configs written by scripts/mcp/write_connector_config.py. Per
+# workstation and per org, they embed a resolved instance URL and consumer key —
+# and a consumer secret when running in client_credentials mode. Never commit one.
+.mcp.json
+.mcp-state/
+**/.mcp.json
+
+# cml_tool.py push backup of the model it replaced
+*.previous
+
+# manage_promotions apply state (incumbents deactivated), written next to a definition file
+*.state.json

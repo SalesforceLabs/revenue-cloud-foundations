@@ -17,29 +17,30 @@ except ImportError:
     CommandException = Exception
 
 
-# Bundles present on disk but deliberately excluded from *compilation* — i.e.
-# from ``publish_agents`` and ``activate_agents``.
-# See todo pack 187: on v68/264, ``RLM_Revenue_Quote_Management``'s
-# ``Configure_Product_Attributes`` action has five currency output params that
-# ``sf agent publish`` no longer accepts as scalars, aborting ``prepare_agents``.
-# The bundle is a standard agent template that changed 262→264 and has not yet
-# been recaptured, so it is omitted rather than hand-patched. The source stays
-# on disk (and is still deployed by ``deploy_agents``, which does not compile)
-# as the capture target — remove the entry once the 264 template is captured and
-# reintroduced.
+# Bundles present on disk but deliberately excluded from ``publish_agents``,
+# ``activate_agents`` and ``deactivate_agents``. Add a bundle's api-name here
+# only when it is on disk but cannot compile; keep its source so it can return.
 #
-# The exclusion is *operation-specific*, not applied at every call site.
-# ``publish_agents``/``activate_agents`` skip the bundle (default), so nothing
-# tries to compile or activate it. ``deactivate_agents`` deliberately keeps it
-# (``include_excluded=True``): on a 262→264 *upgraded* org the old BotVersion may
-# already be published and active, and skipping it there would leave it active
-# indefinitely. Deactivation of a missing/inactive agent is a no-op, so including
-# it is safe on a fresh org too. (``test_agents`` does not discover from disk; it
-# maps a static suite list and never referenced this bundle. Its permission set's
-# ``<agentAccesses>`` binding is separately removed in
+# Todo 538: ``RLM_Quoting_Assistant`` and ``RLM_Revenue_Quote_Management`` are
+# excluded for a Salesforce platform defect. Since about 2026-11-27, publishing
+# any agent that uses the standard PCM actions FindProducts or GetProductDetails
+# (their ``productDetails`` output, typed
+# ``@apexClassType/runtime_industries_cpq__...``) returns HTTP 500 "Internal
+# Error, try again later". Remove both entries, and restore their
+# ``<agentAccesses>`` in unpackaged/post_agents/permissionsets, once Salesforce
+# fixes the defect.
+#
+# ``publish_agents``, ``activate_agents`` and ``deactivate_agents`` all skip
+# excluded bundles, so none of them touches an excluded agent's versions. On an
+# org built before the defect, the excluded agents' published versions stay
+# active: deactivating one would leave it off, since it could not be published
+# again. ``deploy_agents`` still deploys their source (a directory Deploy;
+# deploying a bundle over an active agent succeeds). (``test_agents`` does not
+# discover from disk; it maps a static suite list.) A permission set whose
+# ``<agentAccesses>`` names an excluded bundle must have that block removed in
 # unpackaged/post_agents/permissionsets, since that deploys via a directory
-# Deploy rather than this filter.)
-EXCLUDED_BUNDLES = frozenset({"RLM_Revenue_Quote_Management"})
+# Deploy rather than this filter.
+EXCLUDED_BUNDLES = frozenset({"RLM_Quoting_Assistant", "RLM_Revenue_Quote_Management"})
 
 
 def discover_agent_bundles(bundles_root, *, include_excluded=False):
@@ -47,11 +48,9 @@ def discover_agent_bundles(bundles_root, *, include_excluded=False):
     agent api-name), or ``[]`` if the directory does not exist.
 
     By default, names in ``EXCLUDED_BUNDLES`` are omitted — the contract for
-    the compiling operations (``publish_agents``, ``activate_agents``). Pass
-    ``include_excluded=True`` for ``deactivate_agents``, which must be able to
-    deactivate a bundle that was excluded from publish but may still be active
-    from a prior (e.g. 262→264 upgraded) org; deactivating a missing/inactive
-    agent is a no-op.
+    ``publish_agents``, ``activate_agents`` and ``deactivate_agents``. Pass
+    ``include_excluded=True`` to list them too (``excluded_bundles_on_disk``
+    uses it to name what those tasks skip).
 
     The directory name is the agent api-name for both ``sf agent publish
     authoring-bundle --api-name`` and ``sf agent activate --api-name``; the
@@ -64,6 +63,16 @@ def discover_agent_bundles(bundles_root, *, include_excluded=False):
         p.name
         for p in bundles_root.iterdir()
         if p.is_dir() and (include_excluded or p.name not in EXCLUDED_BUNDLES)
+    )
+
+
+def excluded_bundles_on_disk(bundles_root):
+    """Return the sorted ``EXCLUDED_BUNDLES`` names present under
+    ``bundles_root``, so publish, activate and deactivate can log what they
+    skip."""
+    return sorted(
+        set(discover_agent_bundles(bundles_root, include_excluded=True))
+        - set(discover_agent_bundles(bundles_root))
     )
 
 

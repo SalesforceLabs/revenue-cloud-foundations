@@ -6,9 +6,9 @@
 
 | Object | Purpose | Key Fields |
 |--------|---------|-----------|
-| `PriceBook2` | Price book container | Name, IsStandard, CostBookId |
-| `PriceBookEntry` | Price for a product+selling model in a price book | Product2Id, Pricebook2Id, ProductSellingModelId, UnitPrice, CurrencyIsoCode |
-| `PriceAdjustmentSchedule` | Named adjustment schedule (discounts, surcharges) | Name, Pricebook2Id, CurrencyIsoCode, AdjustmentType |
+| `Pricebook2` | Price book container | Name, IsStandard, CostBookId |
+| `PricebookEntry` | Price for a product+selling model in a price book | Product2Id, Pricebook2Id, ProductSellingModelId, UnitPrice, CurrencyIsoCode |
+| `PriceAdjustmentSchedule` | Named adjustment schedule (discounts, surcharges) | Name, Pricebook2Id, CurrencyIsoCode, ScheduleType, AdjustmentMethod |
 | `PriceAdjustmentTier` | Tier within an adjustment schedule | PriceAdjustmentScheduleId, Product2Id, ProductSellingModelId, LowerBound, UpperBound |
 | `ProductSellingModel` | Selling model type (One-Time, Evergreen, Term-Defined) | Name, SellingModelType |
 | `ProductSellingModelOption` | Binds selling model to product with proration | Product2Id, ProductSellingModelId, ProrationPolicyId |
@@ -39,7 +39,7 @@
 | `ContractItemPrice` | Price at contract-item level |
 | `IndexRate` | Index-based rate data |
 | `PriceRevisionPolicy` | Policy for price revisions |
-| `PricingAPIExecution` | API execution logs |
+| `PricingApiExecution` | API execution logs |
 | `PricingAdjBatchJob` / `PricingAdjBatchJobLog` | Batch adjustment processing |
 | `PricingProcedureResolution` | Procedure plan resolution |
 | `PricingProcessExecution` | Process execution tracking |
@@ -51,23 +51,23 @@
 ## Key Relationships
 
 ```
-PriceBook2 ← PriceBookEntry (Pricebook2Id)
-Product2 ← PriceBookEntry (Product2Id)
-ProductSellingModel ← PriceBookEntry (ProductSellingModelId)
+Pricebook2 ← PricebookEntry (Pricebook2Id)
+Product2 ← PricebookEntry (Product2Id)
+ProductSellingModel ← PricebookEntry (ProductSellingModelId)
 PriceAdjustmentSchedule ← PriceAdjustmentTier (PriceAdjustmentScheduleId)
 Product2 ← PriceAdjustmentTier (Product2Id)
 ProductSellingModel ← PriceAdjustmentTier (ProductSellingModelId)
 AttributeBasedAdjRule ← AttributeAdjustmentCondition (AttributeBasedAdjRuleId)
-ProductSellingModel ← AttributeBasedAdjustment (Lookup)
+ProductSellingModel ← AttributeBasedAdjustment (ProductSellingModelId)
 ProductSellingModel ← PriceBookEntryDerivedPrice (ProductSellingModelId)
 ProductSellingModel ← ProductSellingModelOption (ProductSellingModelId)
-ProrationPolicy ← ProcedurePlanCriterion (ProrationPolicyId)
+ProcedurePlanOption ← ProcedurePlanCriterion (ProcedurePlanOptionId)
 ```
 
 ## SFDMU Data Plan: `qb-pricing`
 
 16 objects across 1 pass with objectSets. Upstream: `qb-pcm` (Product2, PSM, ProrationPolicy, AttributeDefinition).
 
-Key pattern: Most junction/adjustment objects in the **shipped** plan use plain `Insert` (idempotency comes from the `delete_quantumbit_pricing_data` step that runs first, **not** `deleteOldData`) due to composite relationship-traversal externalIds — a **pre-5.6.4 workaround** (Bug 3 is fixed on the 5.6.4+ floor; new plans use `Upsert`, and migrating the shipped plan is the gated `sfdmu-v5-optimization` initiative).
+Key pattern: every junction/adjustment object is `Upsert` on its composite relationship-traversal externalId (todo 298), so the plan reloads into a built org without deleting anything. `delete_quantumbit_pricing_data` is a manual full teardown only. On a built org the platform blocks deleting `AttributeAdjustmentCondition` and entries referenced by quotes.
 
 Read-only references: ProductSellingModel, AttributeDefinition, Product2 (loaded by qb-pcm).

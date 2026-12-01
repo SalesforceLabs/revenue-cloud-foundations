@@ -6,10 +6,6 @@ Provides three CCI tasks for managing constraint model data:
   - ImportCML:   Import constraint model metadata + blob into a Salesforce org
   - ValidateCML: Validate CML file structure and ESC association coverage
 
-Replaces the standalone scripts:
-  - scripts/cml/export_cml.py  (DEPRECATED)
-  - scripts/cml/import_cml.py  (DEPRECATED)
-  - scripts/cml/validate_cml.py (DEPRECATED)
 """
 
 import base64
@@ -19,6 +15,10 @@ import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
+
+# Import before CumulusCI: cumulusci's project_config does sys.modules.setdefault("tasks", <synthetic>) and then
+# sets tasks.__path__ = [], which empties the repo package's path, so a later `tasks.soql_utils` import fails.
+from tasks.soql_utils import option_flag, project_api_version, requested_names, soql_quote
 
 try:
     from cumulusci.core.tasks import BaseTask
@@ -43,6 +43,9 @@ ID_PREFIX_MAP = {
 # ---------------------------------------------------------------------------
 # CML validation regex patterns
 # ---------------------------------------------------------------------------
+# The leading annotation prefix is `(?:@\(.*\)\s*)?`, not `*`: the greedy `.*` already
+# spans every `@(...)` on the line, and repeating the group made a non-matching line
+# backtrack exponentially in its annotation count (CodeQL py/redos).
 TYPE_RE = re.compile(
     r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*([A-Za-z_][A-Za-z0-9_]*))?\s*(\{|;)\s*$"
 )
@@ -51,14 +54,14 @@ RELATION_RE = re.compile(
     r"^\s*relation\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)"
 )
 EXTERN_RE = re.compile(
-    r"^\s*(?:@\(.*\)\s*)*extern\s+([A-Za-z0-9_()]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(=\s*[^;]+)?;"
+    r"^\s*(?:@\(.*\)\s*)?extern\s+([A-Za-z0-9_()]+)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(=\s*[^;]+)?;"
 )
 CONSTRAINT_LINE_RE = re.compile(
-    r"^\s*(?:@\(.*\)\s*)*(constraint|message|preference|require|exclude|rule|setdefault)\b"
+    r"^\s*(?:@\(.*\)\s*)?(constraint|message|preference|require|exclude|rule|setdefault)\b"
 )
 ORDER_RE = re.compile(r"order\s*\(([^)]*)\)")
 FIELD_RE = re.compile(
-    r"^\s*(?:@\(.*\)\s*)*(string|int|boolean|decimal(?:\(\d+\))?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);"
+    r"^\s*(?:@\(.*\)\s*)?(string|int|boolean|decimal(?:\(\d+\))?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);"
 )
 DEFAULT_RE = re.compile(r"defaultValue\s*=\s*(\"[^\"]*\"|[^,\)]+)")
 RANGE_RE = re.compile(r"\[\s*(\d+)\s*\.\.\s*(\d+)\s*\]")
@@ -76,6 +79,34 @@ HEADER_DECL_RE = re.compile(r"^\s*(define|property|extern)\b")
 #: Unresolved tags listed inline in the failure message before it truncates and
 #: defers the rest to a separate log line.
 MAX_INLINE_UNRESOLVED_TAGS = 10
+
+
+#: A double- or single-quoted CML string literal, honouring backslash escapes.
+STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+
+
+#: CSVs ImportCML reads from a model's data_dir unconditionally (the ESC rows
+#: come from data_dir unless a dataset_dirs entry ships its own; the flow's
+#: dataset dir does not). ValidateCML's data_dirs mode requires each one.
+REQUIRED_MODEL_CSVS = (
+    "ExpressionSetDefinitionVersion.csv",
+    "ExpressionSetDefinitionContextDefinition.csv",
+    "ExpressionSet.csv",
+    "ExpressionSetConstraintObj.csv",
+)
+
+
+def expected_blob_filename(esdv: Dict[str, str]) -> str:
+    """The ``blobs/`` file ImportCML uploads for an ExpressionSetDefinitionVersion row.
+
+    Shared with ValidateCML so the validator checks exactly the file the import
+    reads, not merely any ``.ffxblob`` in the directory.
+    """
+    devname = esdv.get("DeveloperName") or ""
+    version_num = esdv.get("VersionNumber") or "1"
+    suffix = f"_V{version_num}"
+    base_dev = devname.replace(suffix, "") if suffix in devname else devname
+    return f"ESDV_{base_dev}_V{version_num}.ffxblob"
 
 
 def describe_esc_import_failure(
@@ -216,12 +247,7 @@ class CMLBaseTask(BaseSalesforceTask):
 
     @property
     def _api_version(self) -> str:
-        if self.options.get("api_version"):
-            return str(self.options["api_version"])
-        return (
-            getattr(self.org_config, "api_version", None)
-            or getattr(self.project_config, "project__package__api_version", "68.0")
-        )
+        return project_api_version(self.project_config, TaskOptionsError, option=self.options.get("api_version"))
 
     @property
     def _headers(self) -> Dict[str, str]:
@@ -315,14 +341,9 @@ class CMLBaseTask(BaseSalesforceTask):
         """Query an sObject by Name and return a Name->Id mapping."""
         if not names:
             return {}
-        name_filter = ",".join(f"'{self._soql_escape(n)}'" for n in names)
+        name_filter = ",".join(soql_quote(n) for n in names)
         records = self.soql_query(f"SELECT Id, Name FROM {obj_name} WHERE Name IN ({name_filter})")
         return {r["Name"]: r["Id"] for r in records}
-
-    @staticmethod
-    def _soql_escape(value: str) -> str:
-        """Escape a string for safe inclusion in a SOQL literal."""
-        return value.replace("\\", "\\\\").replace("'", "\\'")
 
     # -- CSV helpers ---------------------------------------------------
 
@@ -405,7 +426,10 @@ class ExportCML(CMLBaseTask):
 
     def _run_task(self):
         dev_name = self.options["developer_name"]
-        version = str(self.options.get("version", "1"))
+        version = str(self.options.get("version", "1")).strip()
+        if not (version.isascii() and version.isdigit() and int(version) > 0):
+            raise TaskOptionsError(f"version must be a whole number, got {version!r}")
+        version = str(int(version))  # "01" -> "1": the SOQL and the X_V<n> DeveloperName must agree
         output_dir = self.options["output_dir"]
         api_name_versioned = f"{dev_name}_V{version}"
 
@@ -421,7 +445,7 @@ class ExportCML(CMLBaseTask):
                 SELECT ContextDefinitionApiName, ContextDefinitionId,
                        ExpressionSetApiName, ExpressionSetDefinitionId
                 FROM ExpressionSetDefinitionContextDefinition
-                WHERE ExpressionSetDefinition.DeveloperName = '{dev_name}'
+                WHERE ExpressionSetDefinition.DeveloperName = {soql_quote(dev_name)}
             """,
             fields=["ContextDefinitionApiName", "ContextDefinitionId",
                      "ExpressionSetApiName", "ExpressionSetDefinitionId"],
@@ -434,7 +458,7 @@ class ExportCML(CMLBaseTask):
                 SELECT ApiName, Description, ExpressionSetDefinitionId, Id,
                        InterfaceSourceType, Name, ResourceInitializationType, UsageType
                 FROM ExpressionSet
-                WHERE ExpressionSetDefinition.DeveloperName = '{dev_name}'
+                WHERE ExpressionSetDefinition.DeveloperName = {soql_quote(dev_name)}
             """,
             fields=["ApiName", "Description", "ExpressionSetDefinitionId", "Id",
                      "InterfaceSourceType", "Name", "ResourceInitializationType", "UsageType"],
@@ -447,7 +471,7 @@ class ExportCML(CMLBaseTask):
                 SELECT Name, ExpressionSetId, ExpressionSet.ApiName,
                        ReferenceObjectId, ConstraintModelTag, ConstraintModelTagType
                 FROM ExpressionSetConstraintObj
-                WHERE ExpressionSet.ApiName = '{dev_name}'
+                WHERE ExpressionSet.ApiName = {soql_quote(dev_name)}
             """,
             fields=["Name", "ExpressionSetId", "ExpressionSet.ApiName",
                      "ReferenceObjectId", "ConstraintModelTag", "ConstraintModelTagType"],
@@ -474,7 +498,7 @@ class ExportCML(CMLBaseTask):
         primary_soql = f"""
             SELECT {', '.join(primary_fields)}
             FROM ExpressionSetDefinitionVersion
-            WHERE ExpressionSetDefinition.DeveloperName = '{dev_name}'
+            WHERE ExpressionSetDefinition.DeveloperName = {soql_quote(dev_name)}
               AND VersionNumber = {version}
         """
         dest = os.path.join(output_dir, "ExpressionSetDefinitionVersion.csv")
@@ -486,7 +510,7 @@ class ExportCML(CMLBaseTask):
         fallback_soql = f"""
             SELECT {', '.join(fallback_fields)}
             FROM ExpressionSetDefinitionVersion
-            WHERE ExpressionSetDefinition.DeveloperName = '{dev_name}'
+            WHERE ExpressionSetDefinition.DeveloperName = {soql_quote(dev_name)}
               AND VersionNumber = {version}
         """
         self._export_query(soql=fallback_soql, fields=fallback_fields, dest=dest)
@@ -536,7 +560,7 @@ class ExportCML(CMLBaseTask):
             "ProductRelationshipTypeId", "ProductRelationshipType.Name", "Sequence",
         ]
         if component_ids:
-            id_filter = ",".join(f"'{i}'" for i in component_ids)
+            id_filter = ",".join(soql_quote(str(i)) for i in component_ids)
             prc_soql = f"SELECT {', '.join(prc_fields)} FROM ProductRelatedComponent WHERE Id IN ({id_filter})"
         else:
             prc_soql = f"SELECT Id, Name FROM ProductRelatedComponent WHERE Id = '000000000000000AAA'"
@@ -588,7 +612,7 @@ class ExportCML(CMLBaseTask):
         field_str = ", ".join(fields)
         if not ids:
             return f"SELECT {field_str} FROM {obj_name} WHERE Id = '000000000000000AAA'"
-        id_filter = ",".join(f"'{i}'" for i in ids)
+        id_filter = ",".join(soql_quote(str(i)) for i in ids)
         return f"SELECT {field_str} FROM {obj_name} WHERE Id IN ({id_filter})"
 
 
@@ -616,23 +640,22 @@ class ImportCML(CMLBaseTask):
             "required": True,
         },
         "dataset_dirs": {
-            "description": "Comma-separated additional directories for cross-referencing (e.g. qb-pcm plan dir)",
+            "description": "Additional directories for cross-referencing, a list or comma-separated (e.g. qb-pcm plan dir)",
             "required": False,
         },
         "dry_run": {
-            "description": "Log operations without executing (default: false)",
+            "description": "Log operations without executing (default: false, also when blank; a list or an unparseable value is refused)",
             "required": False,
         },
     }
 
     def _run_task(self):
         data_dir = self.options["data_dir"]
-        dataset_dirs_raw = self.options.get("dataset_dirs", "")
-        if isinstance(dataset_dirs_raw, str):
-            dataset_dirs = [d.strip() for d in dataset_dirs_raw.split(",") if d.strip()] if dataset_dirs_raw else []
-        else:
-            dataset_dirs = list(dataset_dirs_raw) if dataset_dirs_raw else []
-        dry_run = str(self.options.get("dry_run", "false")).lower() in ("true", "1", "yes")
+        # Read before any request. None, blank or whitespace is unset (no extra dirs; not a dry run,
+        # while a padded " true " is one); a list item that is not a string, a list for dry_run or an
+        # unparseable dry_run is a TaskOptionsError naming the option.
+        dataset_dirs = requested_names(self.options.get("dataset_dirs"), "dataset_dirs", TaskOptionsError)
+        dry_run = option_flag(self.options.get("dry_run"), "dry_run", TaskOptionsError)
         blob_dir = os.path.join(data_dir, "blobs")
 
         self.logger.info(f"Importing CML data from {data_dir} (dry_run={dry_run})")
@@ -660,7 +683,7 @@ class ImportCML(CMLBaseTask):
         # ExpressionSetDefinitionVersion + ExpressionSetVersion (all inactive). This is
         # why Step 2 can *resolve* the ESDV by DeveloperName even on a fresh org where no
         # ExpressionSetDefinition metadata is deployed -- the version was just provisioned
-        # here. (All four QB constraint models rely on this; none ship ESD metadata.)
+        # here. (Both shipped QB constraint models rely on this; none ship ESD metadata.)
         ess.pop("Id", None)
         ess_id = self._upsert_expression_set(ess, dry_run)
         if not ess_id:
@@ -670,7 +693,7 @@ class ImportCML(CMLBaseTask):
         # Step 2: Resolve ESDV (auto-provisioned by the ExpressionSet upsert in Step 1).
         devname = esdv["DeveloperName"]
         esdv_records = self.soql_query(
-            f"SELECT Id FROM ExpressionSetDefinitionVersion WHERE DeveloperName = '{devname}'"
+            f"SELECT Id FROM ExpressionSetDefinitionVersion WHERE DeveloperName = {soql_quote(devname)}"
         )
         if not esdv_records:
             self.logger.error(f"Could not find ExpressionSetDefinitionVersion for {devname}")
@@ -698,7 +721,7 @@ class ImportCML(CMLBaseTask):
 
         # Step 5: Create ESC records
         existing_esc = self.soql_query(
-            f"SELECT Id FROM ExpressionSetConstraintObj WHERE ExpressionSetId = '{ess_id}'"
+            f"SELECT Id FROM ExpressionSetConstraintObj WHERE ExpressionSetId = {soql_quote(ess_id)}"
         )
         existing_esc_ids = [r["Id"] for r in existing_esc]
         self.logger.info(f"Found {len(existing_esc_ids)} existing ESC records to replace")
@@ -825,9 +848,7 @@ class ImportCML(CMLBaseTask):
             )
 
         # Step 7: Upload blob
-        version_num = esdv.get("VersionNumber", "1")
-        base_dev = devname.replace(f"_V{version_num}", "") if f"_V{version_num}" in devname else devname
-        blob_file = os.path.join(blob_dir, f"ESDV_{base_dev}_V{version_num}.ffxblob")
+        blob_file = os.path.join(blob_dir, expected_blob_filename(esdv))
         if os.path.exists(blob_file):
             if dry_run:
                 self.logger.info(f"[DRY RUN] Would upload blob {blob_file} to ESDV {esdv_id}")
@@ -847,7 +868,7 @@ class ImportCML(CMLBaseTask):
             self.logger.error("ExpressionSet record missing ApiName")
             return None
 
-        existing = self.soql_query(f"SELECT Id FROM ExpressionSet WHERE ApiName = '{api_name}'")
+        existing = self.soql_query(f"SELECT Id FROM ExpressionSet WHERE ApiName = {soql_quote(api_name)}")
         record.pop("ExpressionSetDefinitionId", None)
 
         if existing:
@@ -875,14 +896,14 @@ class ImportCML(CMLBaseTask):
             return
 
         # Resolve ContextDefinition by DeveloperName
-        cd_records = self.soql_query(f"SELECT Id FROM ContextDefinition WHERE DeveloperName = '{cd_apiname}'")
+        cd_records = self.soql_query(f"SELECT Id FROM ContextDefinition WHERE DeveloperName = {soql_quote(cd_apiname)}")
         if not cd_records:
             self.logger.error(f"Could not find ContextDefinition for '{cd_apiname}'")
             return
         cd_id = cd_records[0]["Id"]
 
         # Resolve ExpressionSetDefinition by DeveloperName
-        esd_records = self.soql_query(f"SELECT Id FROM ExpressionSetDefinition WHERE DeveloperName = '{api_name}'")
+        esd_records = self.soql_query(f"SELECT Id FROM ExpressionSetDefinition WHERE DeveloperName = {soql_quote(api_name)}")
         if not esd_records:
             self.logger.error(f"Could not find ExpressionSetDefinition for '{api_name}'")
             return
@@ -890,7 +911,7 @@ class ImportCML(CMLBaseTask):
 
         # Check if ESDCD already exists
         existing = self.soql_query(
-            f"SELECT Id FROM ExpressionSetDefinitionContextDefinition WHERE ExpressionSetDefinitionId = '{esd_id}'"
+            f"SELECT Id FROM ExpressionSetDefinitionContextDefinition WHERE ExpressionSetDefinitionId = {soql_quote(esd_id)}"
         )
 
         if existing:
@@ -980,7 +1001,7 @@ class ImportCML(CMLBaseTask):
         """Query target org for ProductRelatedComponent records and build composite UK -> Id map."""
         if not prc_parent_names:
             return {}
-        name_filter = ",".join(f"'{self._soql_escape(n)}'" for n in prc_parent_names)
+        name_filter = ",".join(soql_quote(n) for n in prc_parent_names)
         records = self.soql_query(f"""
             SELECT Id, Name, ParentProduct.Name, ChildProduct.Name,
                    ChildProductClassification.Name, ProductRelationshipType.Name, Sequence
@@ -1038,19 +1059,27 @@ class ValidateCML(BaseTask):
     """Validate CML constraint model files and ESC association coverage.
 
     This task does NOT require Salesforce org access -- it validates
-    local .cml files and optionally cross-references them against
-    ExpressionSetConstraintObj CSV data.
+    dataset blobs against their ExpressionSetConstraintObj CSV data, or
+    explicitly selected local .cml files with optional association checks.
 
     Extends BaseTask (not CMLBaseTask) since no org connection is needed.
     """
 
     task_options = {
         "cml_dir": {
-            "description": "Directory containing .cml files (default: scripts/cml)",
+            "description": "Explicit directory containing standalone .cml files",
             "required": False,
         },
         "data_dir": {
             "description": "Constraints data plan directory for association checking",
+            "required": False,
+        },
+        "data_dirs": {
+            "description": (
+                "Constraints data directories, a list or comma-separated. Each directory's own "
+                "blobs/*.ffxblob (the model import_cml uploads) is validated against that "
+                "directory's ESC associations. Replaces cml_dir/data_dir when set."
+            ),
             "required": False,
         },
         "expression_set_name": {
@@ -1059,35 +1088,98 @@ class ValidateCML(BaseTask):
         },
     }
 
-    def _run_task(self):
-        cml_dir = self.options.get("cml_dir") or "scripts/cml"
+    def _collect_targets(self) -> List[Tuple[str, str, List[str]]]:
+        """Return ``(path, label, dataset_dirs)`` for every model file to validate.
+
+        With ``data_dirs``, each directory's blob is checked against that
+        directory alone, so every model is validated against its own ESC rows.
+        The blob must be exactly the one ImportCML uploads (named from
+        ``ExpressionSetDefinitionVersion.csv``), and no other may sit beside it:
+        a stale or misnamed blob would otherwise pass here while the import
+        uploads nothing. Otherwise an explicit ``cml_dir`` is required and its
+        files are checked against the single optional ``data_dir``.
+        """
+        # A task option, so requested_names (a list is read, not stringified; a non-string item is
+        # refused by name); _split_list_values stays for CML source text.
+        data_dirs = requested_names(self.options.get("data_dirs"), "data_dirs", TaskOptionsError)
+        if data_dirs:
+            targets = []
+            problems = []
+            for dd in data_dirs:
+                # Every CSV import_cml reads unconditionally must be present with a
+                # row, so the flow fails here, before any import mutates the org,
+                # rather than part-way through steps 7-8.
+                rows_by_file = {}
+                for name in REQUIRED_MODEL_CSVS:
+                    path = os.path.join(dd, name)
+                    if not os.path.exists(path):
+                        problems.append(f"{path} is missing")
+                        continue
+                    with open(path, newline="") as handle:
+                        rows_by_file[name] = list(csv.DictReader(handle))
+                    if not rows_by_file[name]:
+                        problems.append(f"{path} has no rows")
+                esdv_rows = rows_by_file.get("ExpressionSetDefinitionVersion.csv")
+                if not esdv_rows:
+                    continue
+                expected = expected_blob_filename(esdv_rows[0])
+                blob_dir = os.path.join(dd, "blobs")
+                present = sorted(
+                    name for name in (os.listdir(blob_dir) if os.path.isdir(blob_dir) else [])
+                    if name.endswith(".ffxblob")
+                )
+                if expected not in present:
+                    problems.append(
+                        f"{os.path.join(blob_dir, expected)} not found: import_cml would "
+                        f"upload no model (present: {', '.join(present) or 'none'})"
+                    )
+                    continue
+                unexpected = [name for name in present if name != expected]
+                if unexpected:
+                    problems.append(
+                        f"Unexpected blob(s) in {blob_dir}: {', '.join(unexpected)}; "
+                        f"import_cml uploads only {expected}"
+                    )
+                    continue
+                targets.append((os.path.join(blob_dir, expected),
+                                os.path.join(dd, "blobs", expected), [dd]))
+            if problems:
+                raise TaskOptionsError("Incomplete model data: " + "; ".join(problems))
+            return targets
+
+        cml_dir = self.options.get("cml_dir")
+        if not cml_dir:
+            raise TaskOptionsError(
+                "Specify data_dirs to validate shipped model blobs, or cml_dir "
+                "to validate standalone .cml files."
+            )
         data_dir = self.options.get("data_dir")
         dataset_dirs = [data_dir] if data_dir else []
-        expression_set_override = (self.options.get("expression_set_name") or "").strip()
-
-        cml_files = sorted([
-            os.path.join(cml_dir, name)
-            for name in os.listdir(cml_dir)
+        return [
+            (os.path.join(cml_dir, name), name, dataset_dirs)
+            for name in sorted(os.listdir(cml_dir))
             if name.endswith(".cml")
-        ])
+        ]
 
-        if not cml_files:
-            self.logger.warning(f"No .cml files found in {cml_dir}")
+    def _run_task(self):
+        expression_set_override = (self.options.get("expression_set_name") or "").strip()
+        targets = self._collect_targets()
+
+        if not targets:
+            self.logger.warning("No CML model files found to validate")
             return
 
-        self.logger.info(f"Validating {len(cml_files)} CML file(s) in {cml_dir}")
-
-        # Load ESC associations from data directories
-        associations = {}
-        for dd in dataset_dirs:
-            associations.update(self._read_dataset_associations(dd))
+        self.logger.info(f"Validating {len(targets)} CML model file(s)")
 
         all_issues = {}
         association_issues = {}
         has_errors = False
 
-        for path in cml_files:
-            rel_path = os.path.relpath(path, cml_dir)
+        for path, rel_path, dataset_dirs in targets:
+            # Associations come from this target's own data directories only.
+            associations = {}
+            for dd in dataset_dirs:
+                associations.update(self._read_dataset_associations(dd))
             issues, types, relations, leaf_types = self._validate_file(path)
 
             if issues:
@@ -1138,7 +1230,9 @@ class ValidateCML(BaseTask):
                 self.logger.warning(f"  [{severity}] {loc}{message}")
 
         if has_errors:
-            self.logger.error("CML validation found errors")
+            # Step 6 of prepare_constraints guards the imports that follow, so a
+            # structural error must stop the flow rather than only be logged.
+            raise CumulusCIFailure("CML validation found errors (see the [error] lines above)")
 
     # -- CML Parsing ---------------------------------------------------
 
@@ -1166,13 +1260,16 @@ class ValidateCML(BaseTask):
         first_type_line = None
 
         for line_no, line in enumerate(lines, start=1):
-            brace_balance += line.count("{") - line.count("}")
-            paren_balance += line.count("(") - line.count(")")
+            # Count delimiters outside string literals only: a value such as
+            # "}" is data, and a structural error now fails the task.
+            syntax = STRING_LITERAL_RE.sub('""', line)
+            brace_balance += syntax.count("{") - syntax.count("}")
+            paren_balance += syntax.count("(") - syntax.count(")")
             if brace_balance < 0:
                 issues.append(("error", line_no, "Unbalanced '}' brace."))
                 brace_balance = 0
             if paren_balance < 0:
-                issues.append(("warning", line_no, "Unbalanced ')' parenthesis."))
+                issues.append(("error", line_no, "Unbalanced ')' parenthesis."))
                 paren_balance = 0
 
             define_parsed = self._parse_define(line)
@@ -1321,7 +1418,7 @@ class ValidateCML(BaseTask):
         if brace_balance != 0:
             issues.append(("error", None, "Unbalanced '{'/'}' braces in file."))
         if paren_balance != 0:
-            issues.append(("warning", None, "Unbalanced '('/')' parentheses in file."))
+            issues.append(("error", None, "Unbalanced '('/')' parentheses in file."))
 
         for line_no, rel_name, rel_type in relations:
             if rel_type not in types:
@@ -1340,29 +1437,54 @@ class ValidateCML(BaseTask):
 
     @staticmethod
     def _strip_comments(lines: List[str]) -> List[str]:
-        """Remove // and /* */ comments from source lines."""
+        """Remove // and /* */ comments from source lines, leaving string literals intact.
+
+        Scans character by character so a comment marker inside a quoted string
+        (``"/*"``, ``'//'``) is data, not the start of a comment: treating it as a
+        comment would drop real code and, now that a structural error fails the
+        task, reject a valid model. Strings honour backslash escapes and end at
+        the line; block comments may span lines.
+        """
         cleaned = []
         in_block = False
         for line in lines:
-            text = line
-            if in_block:
-                if "*/" in text:
-                    text = text.split("*/", 1)[1]
-                    in_block = False
-                else:
-                    cleaned.append("")
+            out = []
+            i, n = 0, len(line)
+            quote = ""
+            while i < n:
+                ch = line[i]
+                nxt = line[i + 1] if i + 1 < n else ""
+                if in_block:
+                    if ch == "*" and nxt == "/":
+                        in_block = False
+                        i += 2
+                    else:
+                        i += 1
                     continue
-            while "/*" in text:
-                before, rest = text.split("/*", 1)
-                if "*/" in rest:
-                    text = before + rest.split("*/", 1)[1]
-                else:
-                    text = before
-                    in_block = True
+                if quote:
+                    out.append(ch)
+                    if ch == "\\" and nxt:
+                        out.append(nxt)
+                        i += 2
+                        continue
+                    if ch == quote:
+                        quote = ""
+                    i += 1
+                    continue
+                if ch in "\"'":
+                    quote = ch
+                    out.append(ch)
+                    i += 1
+                elif ch == "/" and nxt == "/":
                     break
-            if "//" in text:
-                text = text.split("//", 1)[0]
-            cleaned.append(text)
+                elif ch == "/" and nxt == "*":
+                    in_block = True
+                    i += 2
+                else:
+                    out.append(ch)
+                    i += 1
+            text = "".join(out)
+            cleaned.append(text if text.endswith("\n") or not line.endswith("\n") else text + "\n")
         return cleaned
 
     @staticmethod
@@ -1382,24 +1504,38 @@ class ValidateCML(BaseTask):
         esc_path = os.path.join(dataset_dir, "ExpressionSetConstraintObj.csv")
         if not os.path.exists(esc_path):
             return {}
+        # ApiName -> display Name from the same directory, so a row is reachable
+        # by either: the inferred name is the ApiName, but an
+        # expression_set_name override may pass the display Name
+        # (a display label vs its API name).
+        display_names = {}
+        expr_path = os.path.join(dataset_dir, "ExpressionSet.csv")
+        if os.path.exists(expr_path):
+            with open(expr_path, newline="") as handle:
+                for row in csv.DictReader(handle):
+                    api = (row.get("ApiName") or "").strip()
+                    name = (row.get("Name") or "").strip()
+                    if api and name:
+                        display_names[api] = name
         associations_by_model = {}
         with open(esc_path, newline="") as handle:
             reader = csv.DictReader(handle)
             for row in reader:
-                model_name = row.get("ExpressionSet.Name", "").strip()
-                if not model_name:
-                    model_name = row.get("ExpressionSet.ApiName", "").strip()
-                if not model_name:
+                api = row.get("ExpressionSet.ApiName", "").strip()
+                keys = {k for k in (api, row.get("ExpressionSet.Name", "").strip(),
+                                    display_names.get(api, "")) if k}
+                if not keys:
                     continue
                 tag = row.get("ConstraintModelTag", "").strip()
                 tag_type = row.get("ConstraintModelTagType", "").strip().lower()
                 if not tag or not tag_type:
                     continue
-                entry = associations_by_model.setdefault(model_name, {"type": set(), "port": set()})
-                if tag_type == "type":
-                    entry["type"].add(tag)
-                elif tag_type == "port":
-                    entry["port"].add(tag)
+                for model_name in keys:
+                    entry = associations_by_model.setdefault(model_name, {"type": set(), "port": set()})
+                    if tag_type == "type":
+                        entry["type"].add(tag)
+                    elif tag_type == "port":
+                        entry["port"].add(tag)
         return associations_by_model
 
     @staticmethod
@@ -1413,7 +1549,9 @@ class ValidateCML(BaseTask):
             with open(expr_path, newline="") as handle:
                 reader = csv.DictReader(handle)
                 for row in reader:
-                    name = (row.get("Name") or "").strip()
+                    # ESC rows are keyed by ExpressionSet.ApiName, which differs
+                    # from the display Name for models such as "QuantumBit Bundle".
+                    name = (row.get("ApiName") or row.get("Name") or "").strip()
                     if name:
                         return name
         return cml_name

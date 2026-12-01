@@ -17,21 +17,22 @@ To contribute, create your own copy:
 2. Click the **Fork** button in the top-right corner.
 3. Select your GitHub account as the destination.
 4. GitHub will create your personal fork at
-   `https://github.com/<your-username>/rlm-base-dev`.
+   `https://github.com/<your-username>/<repository-name>`.
 
 ## 2. Clone Your Fork
 
 Clone your personal fork:
 
 ```sh
-git clone https://github.com/<your-username>/rlm-base-dev.git
-cd rlm-base-dev
+git clone https://github.com/<your-username>/<repository-name>.git
+cd <repository-name>
 ```
 
-Add the original repository as the upstream remote:
+Add the repository you forked as the upstream remote (the owner and name shown at the
+top of your fork, under "forked from"):
 
 ```sh
-git remote add upstream https://github.com/bgaldino/rlm-base-dev.git
+git remote add upstream https://github.com/<upstream-owner>/<repository-name>.git
 ```
 
 ## 3. Set Up Your Environment
@@ -40,8 +41,8 @@ Two supported paths — pick one:
 
 - **Containerized (no local toolchain):** `./docker/rlm setup` — see
   [`docker/README.md`](docker/README.md).
-- **Local (Homebrew + pyenv + nvm):** follow the *macOS Environment Setup*
-  section of the [README](README.md), then
+- **Local (Homebrew + pyenv + nvm):** follow the
+  [local installation guide](docs/guides/local-installation.md#macos-environment-setup-homebrew--pyenv--nvm), then
   [`docs/guides/dev-environment-setup.md`](docs/guides/dev-environment-setup.md)
   for the canonical layered view.
 
@@ -50,6 +51,78 @@ Verify the toolchain before you start (no org required):
 ```sh
 cci task run validate_setup
 ```
+
+### Sign your commits
+
+`main`, `preview/*` and `release/*` accept only **signed, verified** commits. GitHub checks the
+commits on your PR branch when it tests the merge, so unsigned commits there can block it, even a
+squash merge. The required `Mechanical checks` job also fails a pull request that contains any
+commit GitHub doesn't mark **Verified**, and lists each one with its author and reason. You can
+still push unsigned commits to your branch while you work; re-sign them (below) before the PR can
+pass. Set this up once, before your first commit.
+
+A commit shows as **Verified** only when its committer email (normally your `user.email`) is a
+verified email on your GitHub account, and the signing key is registered on that same account as
+a *signing* key. SSH signing (git 2.34+) is the simplest:
+
+```sh
+# Use a verified email from GitHub → Settings → Emails. The <id>+<user>@users.noreply.github.com
+# address shown there works, and keeps your real email private.
+git config --global user.email "<verified-email>"
+git config --global gpg.format ssh
+git config --global user.signingkey ~/.ssh/id_ed25519.pub   # any SSH public key of yours
+git config --global commit.gpgsign true
+```
+
+No SSH key yet? `ssh-keygen -t ed25519 -C "<verified-email>"` creates `~/.ssh/id_ed25519`.
+
+Then register the same key as a **signing key**: GitHub → Settings → SSH and GPG keys →
+New SSH key → Key type **Signing Key**. A key added for authentication doesn't count. With the
+GitHub CLI:
+
+```sh
+gh auth refresh -h github.com -s admin:ssh_signing_key
+gh ssh-key add ~/.ssh/id_ed25519.pub --type signing --title "signing"
+```
+
+If your key has a passphrase, load it into `ssh-agent` first, or commits made by tools and AI
+agents will fail.
+
+- **Scope it if you need to.** If other repositories use a different identity, put the settings in
+  a separate file (without `--global`, e.g. `git config --file ~/.gitconfig-rlm …`) and load it for
+  one folder from `~/.gitconfig`. The trailing `/` matches everything below the folder, and `/i`
+  makes the match case-insensitive, which suits macOS:
+
+  ```ini
+  [includeIf "gitdir/i:/path/to/your/repos/"]
+  	path = ~/.gitconfig-rlm
+  ```
+- **Check for a local override.** A value in the repository's own `.git/config` wins over your
+  global setting, so a stray `user.email`, `gpg.format` or `commit.gpgsign=false` there quietly breaks
+  signing. `git config --list --show-scope | grep -E 'user\.|gpg|signingkey'` shows where each value
+  comes from.
+- **GPG and S/MIME also work:** see GitHub's
+  [commit signature verification](https://docs.github.com/authentication/managing-commit-signature-verification) docs.
+- **Commits made in the GitHub web UI** are signed automatically.
+
+Check your setup: after you push, each commit in the PR's **Commits** tab should show
+**Verified**. To re-sign commits you already pushed to your branch, in place, without moving it
+onto a newer base. Set `base` to your PR's base branch first: replaying from any other branch would
+re-sign that branch's commits too and add them to your PR.
+
+```sh
+base=main            # or preview/<n>, release/<n>: the branch your PR targets
+git fetch upstream
+git rebase --exec 'git commit --amend --no-edit --no-verify -S' "$(git merge-base HEAD "upstream/$base")"
+git push --force-with-lease origin HEAD
+```
+
+The push names `origin` and `HEAD` because a branch pushed without `-u` (step 7) has no upstream, so
+a bare `git push --force-with-lease` stops with "has no upstream branch". The lease still checks
+against `origin/<branch>`, so it refuses if someone else pushed there meanwhile.
+
+This rewrites your branch as a straight line. If you merged the base branch into it, redo that as a
+rebase instead.
 
 ## 4. Create a Branch
 
@@ -96,7 +169,13 @@ python -m pytest tests/build_harness tests/txn_data_harness # harness suites —
 
 `pyproject.toml` explains the split: top-level `tests/*.py` use a self-contained
 `check()` aggregator and would false-pass under pytest, so they are run directly;
-the harness suites are the pytest-collected ones. The build-harness suite needs
+the harness suites are the pytest-collected ones. A new top-level suite imports the shared
+aggregator, `from _harness import Harness` (see `tests/_harness.py`), rather than writing its own:
+it reports a raising group, an aborted run, an empty run and a check after the summary as
+failures, which hand-rolled copies have each reported as passes. This is enforced:
+`tests/test_harness.py` fails on any top-level suite that neither imports `_harness` nor hands
+itself to a test framework (`pytest.main`, or `unittest.main` for a unittest TestCase suite).
+A suite of plain `assert` tests ends with `sys.exit(harness.run_tests(globals()))`. The build-harness suite needs
 `pip install -r scripts/build_harness/tui/requirements.txt`, and txn-data-harness
 additionally needs `requests` and `PyYAML`.
 
@@ -105,13 +184,26 @@ For LWC work, check the files you touched rather than the whole repo:
 ```sh
 npx eslint <changed-lwc-files>
 npx prettier --check <changed-files>
-npm test -- --passWithNoTests                              # Jest — the repo has no LWC suites yet,
-                                                           # so a bare `npm test` exits 1
+npm test                                                   # Jest suites (`lwc/<component>/__tests__/`)
 ```
+
+See [lwc-authoring](.cursor/skills/lwc-authoring/SKILL.md) for component conventions.
+
+Jest suites live in `__tests__/` beside the component and mock its Apex imports. Neither
+deploy path ships them: `.forceignore` excludes `**/__tests__/**` from `sf` deploys, and
+CumulusCI's package builder skips `lwc/**/__*`. `rlmDecisionTableManager` has the first
+suite. It pins the dialog's focus trap, the `_connected` guards in `queueRefresh` and
+`poll`, the derived dialog row and error reading. `pr_gate.py` runs every suite as the
+`lwc_jest` check whenever a change touches a path under any `lwc/` directory, the Jest config,
+`package.json`, `package-lock.json`, `sfdx-project.json` or `.nvmrc`. CI's required
+`Mechanical checks` job does the same. Install first with `npm ci --ignore-scripts`, the
+command CI runs, under the Node line in `.nvmrc`. Without Node or `node_modules` the check
+reports MISSING-DEP, which fails the gate. A skipped or todo test fails it too.
 
 `prettier --check` formats Apex but never compiles or runs it. **Apex changes
 need an org**: deploy, then run the tests, then confirm the permission set is
-actually sufficient at runtime.
+actually sufficient at runtime. See
+[apex-authoring](.cursor/skills/apex-authoring/SKILL.md) for class and test conventions.
 
 ```sh
 sf project deploy start --target-org <alias>
@@ -159,16 +251,20 @@ This repository uses [Conventional Commits](https://www.conventionalcommits.org/
 ## 7. Push Your Branch
 
 ```sh
-git push -u origin my-feature-name
+git push origin my-feature-name
 ```
+
+Name the branch rather than passing `-u`: `-u` writes tracking into the
+repository's shared `.git/config`, which every worktree and every
+`scripts/ai/pr_gate.py` run reads.
 
 GitHub will display a **Compare & pull request** button.
 
 ## 8. Open a Pull Request
 
-Target **base branch `main`** (Release 264 / Winter '27, API v68.0). Remaining
-Release 262 maintenance targets the `262` branch; `release/262` and `release/260`
-are frozen references — see *Branch Information* in the [README](README.md).
+Target **base branch `main`**. Work for the next release targets its `preview/<n>`
+branch, and a patch for an earlier line targets its `release/<n>` branch — see
+*Branch Information* in the [README](README.md) for which release each one carries.
 
 Prefix the PR title with the Conventional Commit type that matches your
 commits (`feat:`, `fix:`, `docs:`, `refactor:`, `chore:`), and write a
@@ -210,7 +306,7 @@ To update your PR:
 ```sh
 git add .
 git commit -m "fix: address review feedback"
-git push
+git push origin my-feature-name
 ```
 
 Your PR updates automatically.
@@ -223,8 +319,11 @@ current without pushing to any `main` branch — which
 
 ```sh
 git fetch upstream
-git checkout -b my-next-feature upstream/main
+git checkout --no-track -b my-next-feature upstream/main
 ```
+
+`--no-track` keeps the new branch from tracking `upstream/main`: that tracking entry would otherwise
+be written into the shared `.git/config`, the same write step 7 avoids.
 
 Nothing in this workflow reads your fork's own `main`, so it can stay as it is.
 If you would rather keep it current, use your fork's **Sync fork** button on
@@ -238,6 +337,7 @@ A maintainer merges your PR after approval and green checks.
 
 - Fork the repo, clone your fork, add the upstream remote.
 - Set up the toolchain and run `validate_setup`.
+- Set up commit signing: unsigned commits can't merge.
 - Create a branch — never commit to `main`.
 - Make changes following `AGENTS.md`; update the docs your change touches.
 - Run the validations for what you changed.

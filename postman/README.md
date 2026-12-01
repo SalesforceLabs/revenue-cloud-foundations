@@ -1,14 +1,12 @@
 # Revenue Cloud Postman Collections
 
-API collections for Salesforce Revenue Cloud. The downloadable Postman collection JSON and environment file below are still the Spring '26 (Release 260, API v66.0) baseline and are being regenerated against a live 264 org. The per-domain reference guides under [`docs/`](docs/) have already been re-extracted for Release 264 (Winter '27, API v68.0) — see [Reference Guides](#reference-guides).
+API collections for Salesforce Revenue Cloud. The downloadable Postman collection JSON and environment file below are still the Spring '26 (Release 260, API v66.0) baseline and are being regenerated against a live 264 org. The per-domain reference guides under [`docs/`](../docs/api/) have already been re-extracted for Release 264 (Winter '27, API v68.0) — see [Reference Guides](#reference-guides).
 
 ---
 
 ## Collections
 
-**`Agentforce Revenue Management APIs (v66.0).postman_collection.json`** — The primary, comprehensive collection, covering PCM, Product Discovery, Pricing (Core Pricing + Procedure Plan Definitions), Product Configurator, Rate Management, Transaction Management (including the deprecated v63 quote/order place actions), Usage Management, Billing, and Context Service. Includes a Setup Runner plus three pre-configured runners for end-to-end workflows: Quote-to-Cash, eCommerce, and Billing.
-
-**`Agentforce Revenue Management APIs.postman_collection.json`** — A parallel Postman export of the same v66.0 collection (same domain coverage; differs only in export metadata and a handful of request-level test scripts). Prefer the versioned file above as the canonical import target.
+**`Agentforce Revenue Management APIs (v66.0).postman_collection.json`** — The primary, comprehensive collection, covering PCM, Product Discovery, Pricing (Core Pricing + Procedure Plan Definitions), Product Configurator, Rate Management, Transaction Management (including the deprecated v63 quote/order place actions), Usage Management, Billing, and Context Service. Includes a Setup Runner plus three pre-configured runners for end-to-end workflows: Quote-to-Cash, eCommerce, and Billing. This is the single canonical collection.
 
 ---
 
@@ -30,18 +28,18 @@ API collections for Salesforce Revenue Cloud. The downloadable Postman collectio
 
 ## Reference Guides
 
-Per-domain endpoint references are in `docs/`. Each guide covers HTTP method, URI path, full URL, request body fields, and environment variables.
+Per-domain endpoint references are in [`docs/api/`](../docs/api/). Each guide covers HTTP method, URI path, full URL, request body fields, and environment variables.
 
-- [Product Catalog Management (PCM)](docs/pcm-business-apis-reference.md) — Catalogs, categories, products, index management, unit of measure (22 endpoints)
-- [Product Discovery](docs/product-discovery-apis-reference.md) — Context-aware catalog access, global search, guided selection, qualification (11 endpoints)
-- [Product Configurator](docs/product-configurator-apis-reference.md) — Configure bundles, manage saved configurations, node operations (14 endpoints)
-- [Pricing](docs/pricing-business-apis-v68.md) — Core pricing engine, price contexts, waterfall, API execution logs (19 endpoints)
-- [Rate Management](docs/rate-management-apis-reference.md) — Rate plans and rating waterfall for usage-based billing (2 endpoints)
-- [Transaction Management](docs/transaction-management-apis-reference.md) — Sales transactions, instant pricing, asset lifecycle, ramp deals (21 endpoints)
-- [Usage Management](docs/usage-management-apis-reference.md) — Asset/order/quote usage details, consumption traceability, usage product validation (7 endpoints)
-- [Billing (Quick Reference)](docs/billing-apis-quick-reference.md) — Billing quick reference cheat sheet
-- [Billing (Full Reference)](docs/billing-business-apis-reference.md) — Invoices, payments, credit memos, billing schedules, billing runs (48 endpoints)
-- [Context Service](docs/context-service-apis-reference.md) — Context definitions, nodes, and mappings that power pricing and entitlements (5 endpoints)
+- [Product Catalog Management (PCM)](../docs/api/pcm-business-apis-reference.md) — Catalogs, categories, products, index management, unit of measure (22 endpoints)
+- [Product Discovery](../docs/api/product-discovery-apis-reference.md) — Context-aware catalog access, global search, guided selection, qualification (11 endpoints)
+- [Product Configurator](../docs/api/product-configurator-apis-reference.md) — Configure bundles, manage saved configurations, node operations (14 endpoints)
+- [Pricing](../docs/api/pricing-business-apis-v68.md) — Core pricing engine, price contexts, waterfall, API execution logs (21 endpoints)
+- [Rate Management](../docs/api/rate-management-apis-reference.md) — Rate plans and rating waterfall for usage-based billing (2 endpoints)
+- [Transaction Management](../docs/api/transaction-management-apis-reference.md) — Sales transactions, instant pricing, asset lifecycle, ramp deals (22 endpoints)
+- [Usage Management](../docs/api/usage-management-apis-reference.md) — Asset/order/quote usage details, consumption traceability, usage product validation (7 endpoints)
+- [Billing (Quick Reference)](../docs/api/billing-apis-quick-reference.md) — Billing quick reference cheat sheet
+- [Billing (Full Reference)](../docs/api/billing-business-apis-reference.md) — Invoices, payments, credit memos, billing schedules, billing runs (51 endpoints)
+- [Context Service](../docs/api/context-service-apis-reference.md) — Context definitions, nodes, and mappings that power pricing and entitlements (5 endpoints)
 
 ---
 
@@ -49,9 +47,9 @@ Per-domain endpoint references are in `docs/`. Each guide covers HTTP method, UR
 
 Located in `utilities/`:
 
-- `build_agentforce_collection.py` — Generates the Agentforce collection from source. Run with `python3 utilities/build_agentforce_collection.py`.
-- `validate_collection.py` — Validates all collections for structural integrity, API version compliance, request body validity, and completeness against the v260 API inventory. Run with `python3 utilities/validate_collection.py`.
-- `update_existing_collections.py` — Applies v260 updates to the RLM and RCA collections. Idempotent.
+- `validate_collection.py` — Validates all collections for structural integrity, API version compliance, request body validity, and completeness against the v260 (v66.0) API inventory. Validates every collection in `postman/` by default. Run with `python3 utilities/validate_collection.py`.
+
+The checked-in collection JSON is the only source of truth. It is a Postman export (OAuth 2.0 collection auth, request scripts, bodies), edited in Postman or by hand and re-exported. There is no generator; a former Python builder was retired because it produced different output (bearer auth, different scripts, headers, bodies and descriptions) and had never been used after its initial import. Run `validate_collection.py` after every change.
 
 ---
 
@@ -63,8 +61,8 @@ Industries Developer Guide, CML User Guide) have been replaced by the
 markdown captured per release.
 
 - Snapshots live at `docs/salesforce/{release}/help/` (e.g. `docs/salesforce/262/help/`).
-- Refresh them per release via the `snapshot_{area}_help_{release}` CCI tasks
-  in `cumulusci.yml`.
+- Refresh them per release with `python -m scripts.doc_snapshot help --release {release} --area all`
+  (see `scripts/doc_snapshot/README.md`).
 - Authoring guidance: `.cursor/skills/revenue-cloud-docs/SKILL.md`.
 
 ---
@@ -107,7 +105,7 @@ The Setup Runner queries your org and populates all of the following:
 | Product Selling Models | `defaultOneTimePSMId`, `defaultEvergreenMonthlyPSMId`, `defaultEvergreenAnnualPSMId`, `defaultTermMonthlyPSMId`, `defaultTermDefinedAnnualPSMId` |
 | Pricebook | `standardPricebookId` |
 | Pricebook Entries (by type) | `defaultOneTimePBEId`, `defaultEvergreenMonthlyPBEId`, `defaultEvergreenAnnualPBEId`, `defaultTermMonthlyPBEId`, `defaultTermDefinedAnnualPBEId` |
-| Context (Default) | `contextDefinitionId`, `contextMappingId`, `pricingProcedureId` |
+| Context (Default) | `contextDefinitionId`, `contextMappingId`, `defaultPricingProcedureId` |
 | Context (Custom) | `customContextDefinitionId`, `customContextMappingId` |
 | Context (Cart) | `cartContextDefinitionId`, `cartContextMappingId` |
 | Context (Product Discovery) | `pdContextDefinitionId`, `pdContextMappingId` |
@@ -205,7 +203,7 @@ Services used in this collection:
 - Check the Postman console > Response tab for the error message from Salesforce
 
 **pn.execution / pm.execution errors in test scripts**
-- The collection uses `pm.execution.setNextRequest(null)` — if you see `pn.execution` references, regenerate the collection with `build_agentforce_collection.py`
+- The collection uses `pm.execution.setNextRequest(null)` — if you see `pn.execution` references, fix the reference by hand in the canonical collection JSON
 
 ---
 

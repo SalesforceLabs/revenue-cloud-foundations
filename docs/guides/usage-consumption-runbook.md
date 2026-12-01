@@ -76,7 +76,9 @@ consumption quietly drains the anchor's grant at the anchor's undiscounted rate.
 > `RLM_Platform_Event_CreateAssetOrderEvent_Stamp_Asset_Renewal_Info` handles by refreshing
 > the rate decision tables — `Commitment_based_Rate_Adjustment` among them since
 > **2026-07-26**, on both the 262 and 264 lines. A live check shows it refreshing within
-> seconds of the asset rows being created — 3 on a 264 run.
+> seconds of the asset rows being created — 3 on a 264 run. The flow ran as the user who
+> activated the order, and its refreshes ran when a non-admin activated one (one 264 scratch org,
+> 2026-11-18; decision-tables skill, rule 1).
 >
 > **On an org built before that date**, nothing re-syncs it and a commitment sold after the
 > build is invisible to the commitment-rate lookup — consumption rates at the undiscounted
@@ -206,8 +208,10 @@ sf apex run --file scripts/apex/validateRatedUsage.apex --target-org <alias>
 > an old pending journal fails a clean run, and old rated summaries satisfy the
 > arithmetic while the usage you just uploaded never rated at all.
 
-The report shows what the runtime actually did — buckets, drawdown, rating. The
-validator asserts it: `TotalAmount = OverageQuantity × NetUnitRate`, that rating
+The report shows what the runtime actually did — buckets, drawdown, rating. It labels
+each bucket MONTHLY, TERM or OPEN with its window; only MONTHLY rows hold a period's
+consumption and balance. Add `--as-of <a day in the period>` to list only the buckets
+covering that day. The validator asserts it: `TotalAmount = OverageQuantity × NetUnitRate`, that rating
 actually reached `RatingComplete`, and that the commitment drained before the grant.
 
 Expected drawdown order, and the bases each uses:
@@ -241,11 +245,17 @@ product column too. The policy is per product *and* resource, not per resource.
 
 ## Step 5 — Reset
 
-**In the org (for demo users).** The Account Utilities action clears an account's
+**In the org (admins only).** The Reset Account action clears an account's
 orders, assets, contracts, invoices, quotes, opportunities **and its entire usage
-graph**. It requires the `RLM_UtilitiesPermset` permission set, assigned on both
-`quantumbit` and `tso` builds. It is destructive and has no confirmation step —
-it resets the account you invoke it on.
+graph**. Its Transactional scope keeps the quotes and opportunities, except quotes
+built on its assets (renewals and amendments), renewal opportunities, and an
+opportunity whose quotes are all deleted. It is for administrators: it shows only to a user with Modify All Data and
+View All Data, and refuses anyone else before changing anything. It is destructive
+and has no confirmation step — it resets the account you invoke it on. It ends on a
+screen that lists what it removed and what it kept. A run that stops in its usage
+cleanup keeps those deletes and asks to be run again; one that stops later keeps
+only its usage deletes, and says whether a rerun gets further or what to delete
+first (see `unpackaged/post_utils/README.md`).
 
 **From the CLI (whole org).**
 
@@ -288,9 +298,9 @@ To rebuild from clean, the asset must go too:
 | Goal | Do this |
 |------|---------|
 | Clear usage, then use a **different** period | `clearUsageData.apex` alone (leave `DELETE_ASSET_RATE_CARD_ENTRIES = false`) |
-| Re-test the **same** period | Full per-account reset via **Account Utilities**, then rebuild the asset — a usage clear is not enough (see above) |
+| Re-test the **same** period | Full per-account reset via **Account Utilities** (admins only), then rebuild the asset — a usage clear is not enough (see above) |
 | Reload `qb-rates` design-time data | `clearUsageData.apex` with `DELETE_ASSET_RATE_CARD_ENTRIES = true` — ARCEs reference the RateCardEntry rows and block their replacement |
-| Rebuild the asset from scratch | Full per-account reset via **Account Utilities** in the org (removes assets, orders, quotes **and** the usage graph), then rebuild |
+| Rebuild the asset from scratch | Full per-account reset via **Account Utilities** in the org, admins only (removes assets, orders, quotes **and** the usage graph), then rebuild |
 
 Re-run whichever you use until the reported remaining counts read **0** — a partial
 teardown is expected on a large graph and is real progress, not a failure.
@@ -311,7 +321,7 @@ teardown is expected on a large graph and is real progress, not a failure.
 | Prices right in USD, wrong in another currency | A pricing lookup step missing `CurrencyIsoCode` |
 | `CommitmentQuantity` / `CommitmentSpend` entitlement stuck `PENDING` | Platform issue, **still present in 264**. On a fresh 264 org both model types hold every entitlement at `PENDING` and produce zero buckets, while an `Anchor` sold on the same org reaches `PROCESSED` — so the asset looks fine and simply never rates. Sell a `Commit` product (`QB-CMT-TKN-*`) instead |
 
-Deeper diagnosis: [Troubleshooting skill](../../.cursor/skills/troubleshooting/SKILL.md)
+Deeper diagnosis: [Troubleshooting skill](../../.cursor/skills/troubleshooting/usage-and-billing-errors.md)
 → *Usage & Consumption Errors*.
 
 ## Reference

@@ -48,13 +48,16 @@ lifecycle (:class:`_lifecycle.LifecycleEngine`), exactly like a Connect mutation
 and, because a Connect mutation clobbers labels, a relabel must run **last**.
 """
 
+import json
 import re
+import tempfile
 import xml.etree.ElementTree as ET
 from copy import deepcopy
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 from ._client import ExpressionSetClientError, soql_literal
+from ._guards import VERSION_FIELDS, relabel_command
 
 ESDV_SOBJECT = "ExpressionSetDefinitionVersion"
 
@@ -486,7 +489,7 @@ def restore_labels_after_clobber(
         return {"ok": True, "changed": [], "error": None}
     try:
         rows = engine.t.soql(
-            "SELECT Id, ApiName, IsActive, VersionNumber FROM ExpressionSetVersion "
+            f"SELECT {VERSION_FIELDS} FROM ExpressionSetVersion "
             f"WHERE ExpressionSetId = '{soql_literal(es_id)}' "
             f"AND ApiName = '{soql_literal(version_api_name)}'"
         )
@@ -494,9 +497,12 @@ def restore_labels_after_clobber(
             log(f"Note: could not restore labels — version '{version_api_name}' "
                 f"not found after the mutation.")
             return {"ok": False, "changed": [], "error": "version not found"}
+        # Reactivate only a version that is active now: an overlay aimed at a
+        # draft must leave the draft inactive after relabelling it.
         result = relabel_version(
             engine, es_def_id=es_def_id, esv=rows[0],
-            name_to_label=name_to_label, activate_after=True, cascade=cascade,
+            name_to_label=name_to_label,
+            activate_after=bool(rows[0].get("IsActive")), cascade=cascade,
         )
         if result["changed"]:
             log(f"Restored {len(result['changed'])} step label(s) clobbered by the "
@@ -504,9 +510,141 @@ def restore_labels_after_clobber(
         else:
             log("No step labels needed restoring after the Connect PATCH.")
         return {"ok": True, "changed": result["changed"], "error": None}
-    except Exception as exc:  # noqa: BLE001 — restore must never fail the mutation
+    except Exception as exc:  # noqa: BLE001 — report restore and lifecycle failures
         log(f"⚠ Connect mutation succeeded but label RESTORE failed ({exc}). The "
-            f"procedure stays LIVE (a relabel is non-corrupting, so the version was "
-            f"reactivated) — only the readable labels are stale (spaceless names). "
-            f"Re-run relabel_expression_set.py --expression-set <name> to restore them.")
+            f"readable labels may be stale. Check the version and referencing plan "
+            f"activation states; to restore the labels: "
+            + relabel_hint(engine, es_id=es_id, es_def_id=es_def_id,
+                           version_api_name=version_api_name,
+                           name_to_label=name_to_label))
         return {"ok": False, "changed": [], "error": str(exc)}
+
+
+def relabel_hint(engine, *, es_id: str, es_def_id: str, version_api_name: str,
+                 name_to_label: Dict[str, str], no_activate: Optional[bool] = None) -> str:
+    """How to restore ``name_to_label`` on one version, as a relabel_expression_set.py
+    command that runs as printed. It reads the version now: only labels for steps
+    it still has go to the JSON file (relabel refuses a named step the version
+    lacks), and ``--no-activate`` is added when it is inactive, so the command does
+    not switch it on (``no_activate`` overrides). The command names the run's org
+    (the transport's ``target_org``) and the set."""
+    if getattr(engine, "dry_run", False):
+        return "nothing to restore in a preview (no PATCH was sent)."
+    keep, active = dict(name_to_label), None
+    try:
+        rows = engine.t.soql(
+            f"SELECT {VERSION_FIELDS} FROM ExpressionSetVersion "
+            f"WHERE ExpressionSetId = '{soql_literal(es_id)}' "
+            f"AND ApiName = '{soql_literal(version_api_name)}'"
+        )
+        if rows:
+            active = bool(rows[0].get("IsActive"))
+            esdv = resolve_esdv(engine.t, es_def_id=es_def_id,
+                                version_number=rows[0].get("VersionNumber"),
+                                version_api_name=version_api_name)
+            current = step_labels(fetch_metadata(engine.t, esdv["Id"]))
+            keep = {n: l for n, l in name_to_label.items() if l and n in current}
+    except Exception:  # noqa: BLE001 -- the read only narrows the command
+        pass
+    if not keep:
+        return f"nothing to restore on {version_api_name} (none of its labelled steps remain)."
+    if no_activate is None:
+        no_activate = active is False
+    try:
+        with tempfile.NamedTemporaryFile(
+                "w", encoding="utf-8", suffix=".json", delete=False,
+                prefix=f"relabel-{version_api_name}-") as fh:
+            json.dump(keep, fh, indent=2, ensure_ascii=False)
+            path = fh.name
+    except OSError as exc:
+        return f"could not save the labels to a file for relabel_expression_set.py ({exc})."
+    try:
+        rows = engine.t.soql("SELECT DeveloperName FROM ExpressionSetDefinition "
+                             f"WHERE Id = '{soql_literal(es_def_id)}'")
+        set_name = (rows[0].get("DeveloperName") if rows else None) or None
+    except Exception:  # noqa: BLE001 -- only fills a message
+        set_name = None
+    command = relabel_command(path, target_org=getattr(engine.t, "target_org", None),
+                              es_api_name=set_name, version_api_name=version_api_name,
+                              no_activate=no_activate)
+    if command is None or (active is None and not no_activate):
+        # A value is unknown (the org, the set, or whether the version is active,
+        # which decides --no-activate): describe the step instead.
+        return (f"run relabel_expression_set.py on {version_api_name} with "
+                f"--labels-file {path} (the labels saved), adding --no-activate if "
+                "the version is inactive.")
+    return f"run {command}"
+
+
+def capture_version_labels(
+    transport,
+    versions: List[Dict[str, Any]],
+    logger=None,
+    *,
+    es_def_id: str,
+    extra_labels: Optional[Dict[str, str]] = None,
+    extra_version: Optional[Dict[str, Any]] = None,
+) -> List[tuple]:
+    """Snapshot readable labels for EVERY version a Connect PATCH will clobber.
+
+    A full-graph Connect PATCH resets step labels on every version of the set,
+    not just the one it edits, so mutators capture all of them. ``extra_labels``
+    (an overlay's labels for its new steps) are layered onto ``extra_version``
+    only. Returns ``[(ApiName, Id, {name: label}), ...]`` for versions with
+    something to restore; best-effort like :func:`capture_labels`.
+    """
+    maps = []
+    for version in versions:
+        captured = capture_labels(
+            transport, version.get("ApiName"), logger,
+            es_def_id=es_def_id, version_number=version.get("VersionNumber"),
+        )
+        if extra_version and version.get("VersionNumber") == extra_version.get("VersionNumber"):
+            captured = {**captured, **(extra_labels or {})}
+        if captured:
+            maps.append((version.get("ApiName"), version.get("Id"), captured))
+    return maps
+
+
+def restore_version_labels(
+    engine,
+    restore_maps: List[tuple],
+    *,
+    es_id: str,
+    es_def_id: str,
+    cascade: bool = True,
+    skip_version_id: Optional[str] = None,
+    deferred_wait: bool = False,
+) -> Dict[str, Any]:
+    """Restore every captured version's labels; aggregate the per-version results.
+
+    ``skip_version_id`` leaves one version alone (the toggled version under
+    ``--no-activate``, whose relabel would need the reactivation it was asked
+    to skip, or under ``--no-wait`` the one whose activation is unconfirmed:
+    ``deferred_wait``, whose printed relabel command reactivates it);
+    ``skipped`` reports whether that happened. Non-fatal like
+    :func:`restore_labels_after_clobber`. Returns
+    ``{"ok", "changed", "error", "skipped"}``.
+    """
+    failures, changed, skipped = [], [], False
+    for api_name, version_id, name_to_label in restore_maps:
+        if skip_version_id and version_id == skip_version_id:
+            skipped = True
+            if not engine.dry_run:  # a preview patched nothing
+                engine.log(f"Labels on {api_name} are left as the PATCH set them "
+                           f"({'--no-wait' if deferred_wait else '--no-activate'}); to restore them"
+                           + ("" if deferred_wait else " and keep it inactive") + ": "
+                           + relabel_hint(engine, es_id=es_id, es_def_id=es_def_id,
+                                          version_api_name=api_name,
+                                          name_to_label=name_to_label,
+                                          no_activate=not deferred_wait))
+            continue
+        result = restore_labels_after_clobber(
+            engine, es_id=es_id, es_def_id=es_def_id, version_api_name=api_name,
+            name_to_label=name_to_label, cascade=cascade,
+        )
+        changed += result.get("changed") or []
+        if not result.get("ok", True):
+            failures.append(f"{api_name}: {result.get('error')}")
+    return {"ok": not failures, "changed": changed,
+            "error": "; ".join(failures) or None, "skipped": skipped}

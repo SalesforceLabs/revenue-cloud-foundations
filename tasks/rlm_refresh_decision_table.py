@@ -1,72 +1,51 @@
+import time
 from abc import abstractmethod
+from typing import List
 
-# ⚠ Guarded, matching tasks/rlm_apex_file.py and the pattern
-# cci-orchestration/custom-task-authoring.md prescribes. Without this the module cannot
-# be imported without CumulusCI installed, which broke the offline suite in
-# tests/test_decision_table_tasks.py: it died on this import before a single check ran,
-# while its docstring claimed no CumulusCI install was needed. The sibling
-# rlm_manage_decision_tables.py already degraded this way; only this file did not.
+# Import before CumulusCI: cumulusci's project_config does sys.modules.setdefault("tasks", <synthetic>) and then
+# sets tasks.__path__ = [], which empties the repo package's path, so a later `tasks.soql_utils` import fails.
+from tasks.soql_utils import option_flag, option_text, project_api_version, requested_names, soql_quote
+
+# Why: .cursor/skills/cci-orchestration/custom-task-authoring.md → Import Pattern (tasks.* first) and Task Options (no offline process_bool_arg fallback).
 try:
     import requests
     from cumulusci.tasks.sfdx import SFDXBaseTask
     from cumulusci.core.keychain import BaseProjectKeychain
-    from cumulusci.core.utils import process_bool_arg
+    from cumulusci.core.exceptions import CommandException, TaskOptionsError
 except ImportError:  # pragma: no cover - exercised only in the offline test environment
     requests = None
     SFDXBaseTask = object
     BaseProjectKeychain = object
+    CommandException = Exception
+    TaskOptionsError = Exception
 
-    def process_bool_arg(arg):
-        """Offline fallback for cumulusci.core.utils.process_bool_arg: same vocabulary,
-        same TypeError on an uninterpretable value. NOT identical — CCI emits two
-        DeprecationWarnings for None that this does not; both call sites pre-empt None
-        with `or False`, so that path is unreachable either way."""
-        if isinstance(arg, (int, bool)):
-            return bool(arg)
-        if arg is None:
-            return False
-        if isinstance(arg, str):
-            if arg.lower() in ("yes", "y", "true", "on", "1"):
-                return True
-            if arg.lower() in ("no", "n", "false", "off", "0"):
-                return False
-        raise TypeError(f"Cannot interpret as boolean: `{arg}`")
 
-# ExtendStandardContext is a custom task that extends the SFDXBaseTask provided by CumulusCI.
+CONNECTION_ATTEMPTS = 3
+
+
+def queued_guidance(is_incremental):
+    """What to check once a queued refresh completes. Kept identical to the copy in
+    rlm_manage_decision_tables.py; tests/test_decision_table_tasks.py holds them together."""
+    # Why: .cursor/skills/decision-tables/lifecycle-and-refresh.md → The CCI refresh tasks → Queued is not refreshed.
+    # False requests no incremental; it is not a request for a full refresh.
+    requested = ("an incremental request does not fix the type that runs" if is_incremental
+                 else "with no incremental requested, the platform chooses the type")
+    return (
+        f"Completion is asynchronous, and {requested}: "
+        "a full refresh advances LastSyncDate, an incremental one only LastIncrementalSyncDate. "
+        "AFTER the job completes, judge it by the later of the two."
+    )
+
+
+# Queues the refreshDecisionTable action for each named table; backs every refresh_dt_* task.
 class RefreshDecisionTable(SFDXBaseTask):
 
-    # This task always needs an org. Without the flag, SFDXBaseTask leaves
-    # salesforce_task False, the CLI builds no --org option, and every
-    # refresh_dt_* task silently runs against the CCI DEFAULT org — so the
-    # obvious remediation for a stale table (`cci task run refresh_dt_commerce
-    # --org <alias>`) fails outright with "No such option: --org". Part of the
-    # repo-wide sweep tracked in issue #320; this and ManageDecisionTables are
-    # done, the rest of the 102 are not.
+    # Why: .cursor/skills/decision-tables/lifecycle-and-refresh.md → The CCI refresh tasks → Auth and the token refresh.
     salesforce_task = True
 
     def _update_credentials(self):
-        """
-        Refresh the OAuth token before the task runs.
-
-        ⚠ The flag above buys `--org`, NOT a token refresh. `SFDXBaseTask` descends from
-        `Command`, which — unlike `SalesforceCommand` — never sets `salesforce_task`, and
-        so inherits `BaseTask._update_credentials`, a bare `pass`. This task builds its
-        own `Authorization: Bearer` header from `org_config.access_token`, and
-        `_make_request` returns None on any non-2xx, which `_refresh_decision_table` only
-        logs — so a token that failed to refresh would mean every table goes unrefreshed
-        while the flow step stays green.
-
-        ⚠ Scope that risk honestly rather than restating it as a live danger. CCI wraps
-        the sf CLI and leverages its auth, so every org here is an `SfdxOrgConfig` (or its
-        `ScratchOrgConfig` subclass), which resolves `access_token` through `sfdx_info` —
-        a `sf org display` behind a TTL cache — and is therefore always fresh. The
-        stale-token shape needs a plain `OrgConfig` from `cci org connect`, which this
-        project does not use; verified against the keychain 2026-07-27, zero plain
-        `OrgConfig`. Insurance for the class, not a fix for anything seen here.
-        """
-        # save_if_changed, matching BaseSalesforceTask. Why there is no connected-app
-        # handling: see the same method on ManageDecisionTables, which carries the single
-        # record of this project's auth model rather than a second copy of it.
+        """Refresh the OAuth token before the task runs."""
+        # Why: .cursor/skills/decision-tables/lifecycle-and-refresh.md → The CCI refresh tasks → Auth and the token refresh.
         with self.org_config.save_if_changed():
             self.org_config.refresh_oauth_token(self.project_config.keychain)
 
@@ -76,11 +55,11 @@ class RefreshDecisionTable(SFDXBaseTask):
             "description": "The access token for the org. Defaults to the project default",
         },
         "developerNames": {
-            "description": "Required. API name of an active decision table that you want to refresh.",
+            "description": "Required. DeveloperName of each active decision table to refresh: a comma-separated string or a list. Blank entries are ignored; an empty value is refused.",
             "required": True,
         },
         "isIncremental": {
-            "description": "Specifies whether to trigger an incremental refresh (true) or not (false). If set to true, this field triggers an update only on changes made to the recent sObject data instead of performing a full refresh.",
+            "description": "Specifies whether to trigger an incremental refresh (true) or not (false); blank or unset means false, a list is refused, and an unparseable value such as maybe is refused. If set to true, this field triggers an update only on changes made to the recent sObject data instead of performing a full refresh. An incremental refresh advances LastIncrementalSyncDate, not LastSyncDate. In Release 264, false lets the platform choose full or incremental itself.",
             "required": False,
         },
     }
@@ -102,61 +81,109 @@ class RefreshDecisionTable(SFDXBaseTask):
     # Prepare runtime by loading keychain and setting up access token and instance URL from options or defaults
     def _prep_runtime(self):
         self._load_keychain()
-        self.access_token = self.options.get("access_token", self.org_config.access_token)
-        self.instance_url = self.options.get("instance_url", self.org_config.instance_url)
+        # A falsy non-string (YAML false or 0) is unset, not the text "False" or "0".
+        self.access_token = option_text(self.options.get("access_token") or None, "access_token", TaskOptionsError) or self.org_config.access_token
+        self.instance_url = option_text(self.options.get("instance_url") or None, "instance_url", TaskOptionsError) or self.org_config.instance_url
+
+    def _option_text(self, name):
+        return option_text(self.options.get(name), name, TaskOptionsError)
+
+    def _option_flag(self, name) -> bool:
+        """soql_utils.option_flag: None, blank or whitespace is False, any int its truth value, and a
+        list or an unparseable value is refused by name."""
+        return option_flag(self.options.get(name), name, TaskOptionsError)
+
+    def _option_names(self, name) -> List[str]:
+        return requested_names(self.options.get(name), name, TaskOptionsError)
 
     # Execute the task after preparation, where the core functionality will be implemented
     def _run_task(self):
+        # Options are read before any request: a refused option must leave the org untouched.
+        # Why: .cursor/skills/cci-orchestration/custom-task-authoring.md → Task Options (the option helpers).
+        developer_names = self._option_names("developerNames")
+        is_incremental = self._option_flag("isIncremental")
+        if not developer_names:
+            raise TaskOptionsError("developerNames is required: name at least one decision table to refresh")
         self._prep_runtime()
         
-        # Debug: Print the type and content of self.options
-        self.logger.info(f"Type of self.options: {type(self.options)}")
-        self.logger.info(f"Content of self.options: {self.options}")
-
-        # Check if self.options is a list (which it shouldn't be)
-        if isinstance(self.options, list):
-            raise TypeError("self.options is a list, but it should be a dictionary. This is likely a configuration issue.")
-
-        # Safely get developerNames and isIncremental.
-        # ⚠ process_bool_arg: CCI passes CLI options through as STRINGS, so
-        # `-o isIncremental false` arrives as "false" — truthy — and would send a
-        # non-boolean into a REST field documented as Boolean while logging the wrong
-        # refresh mode. YAML callers pass a real bool and are unaffected.
-        developer_names = self.options.get("developerNames")
-        is_incremental = process_bool_arg(self.options.get("isIncremental") or False)
-
         # Debug: Print the values of developer_names and is_incremental
         self.logger.info(f"developer_names: {developer_names}")
         self.logger.info(f"is_incremental: {is_incremental}")
 
-        # Check if developer_names is None or empty
-        if not developer_names:
-            raise ValueError("developerNames is required but was not provided or is empty")
+        # De-duplicate, then skip missing/inactive tables and fail on any that do not queue.
+        # Why: .cursor/skills/decision-tables/lifecycle-and-refresh.md → The CCI refresh tasks → Missing, inactive and failed tables.
+        seen = set()
+        developer_names = [
+            name for name in developer_names
+            if not (name.lower() in seen or seen.add(name.lower()))
+        ]
+        found = self._query_decision_table_statuses(developer_names)
+        missing, inactive, refreshable = [], [], []
+        for name in developer_names:
+            table = found.get(name.lower())
+            if table is None:
+                missing.append(name)
+            elif table.get("Status") != "Active":
+                inactive.append(f"{name} ({table.get('Status')})")
+            else:
+                # The org's spelling, not the caller's.
+                refreshable.append(table["DeveloperName"])
+        if missing:
+            self.logger.warning(
+                f"Skipping {len(missing)} decision table(s) not in this org: {', '.join(missing)}"
+            )
+        if inactive:
+            self.logger.warning(
+                f"Skipping {len(inactive)} decision table(s) that are not Active; refreshDecisionTable "
+                f"needs an active table: {', '.join(inactive)}"
+            )
+        failed = []
+        for name in refreshable:
+            # One table's exception must not abandon the tables after it.
+            try:
+                queued = self._refresh_decision_table(name, is_incremental)
+            except Exception as exc:
+                self.logger.error(f"Exception refreshing Decision Table '{name}': {exc}")
+                queued = False
+            if not queued:
+                failed.append(name)
+        self.logger.info(
+            f"Refresh summary: {len(refreshable) - len(failed)} queued, "
+            f"{len(failed)} not queued, {len(missing) + len(inactive)} skipped"
+        )
+        if failed:
+            raise CommandException(
+                f"Failed to queue a refresh for {len(failed)} decision table(s): {', '.join(failed)}"
+            )
 
-        # Convert to list if it's a string.
-        # ⚠ Split on commas. The flow always passes a real YAML list so this path is
-        # latent there, but `cci task run refresh_dt_rating -o developerNames "A,B"`
-        # otherwise asks the org to refresh one table literally named "A,B" — which
-        # does not exist, and (see _refresh_decision_table) only logs an error while
-        # the task still exits 0. Same fix applied in rlm_manage_decision_tables.py.
-        if isinstance(developer_names, str):
-            developer_names = [part.strip() for part in developer_names.split(",") if part.strip()]
-            if not developer_names:
-                raise ValueError("developerNames was provided but contained no usable names")
-        elif not isinstance(developer_names, list):
-            raise ValueError(f"developerNames must be a string or a list of strings, but got {type(developer_names)}")
+    def _query_decision_table_statuses(self, developer_names):
+        """Return {lowercased DeveloperName: record} for the named tables in the org.
 
-        for developer_name in developer_names:
-            self._refresh_decision_table(developer_name, is_incremental)
+        Raises when the query itself fails: without it a missing table cannot be told
+        apart from a failed refresh, and the refreshes would fail for the same reason.
+        """
+        quoted = ", ".join(soql_quote(name) for name in developer_names)
+        url, headers = self._build_url_and_headers("query")
+        response = self._make_request(
+            "get",
+            url,
+            headers=headers,
+            params={"q": "SELECT DeveloperName, Status FROM DecisionTable "
+                         f"WHERE DeveloperName IN ({quoted})"},
+        )
+        if not isinstance(response, dict) or "records" not in response:
+            raise CommandException("Could not query DecisionTable to check which tables exist in this org")
+        return {rec["DeveloperName"].lower(): rec for rec in response["records"]}
 
-    # Core logic to refresh decision tables
+    # Core logic to refresh decision tables. Returns True only when the refresh queued.
     def _refresh_decision_table(self, developer_name, is_incremental):
         url, headers = self._build_url_and_headers("actions/standard/refreshDecisionTable")
+        # Why: .cursor/skills/decision-tables/lifecycle-and-refresh.md → The CCI refresh tasks → Request shape.
         payload = {
             "inputs": [
                 {
                     "decisionTableApiName": developer_name,
-                    "isIncremental": is_incremental
+                    "isDecisionTableIncremental": is_incremental
                 }
             ]
         }
@@ -171,39 +198,23 @@ class RefreshDecisionTable(SFDXBaseTask):
                 if len(response) > 0:
                     result = response[0]
                 else:
-                    self.logger.warning(f"Empty response list for Decision Table '{developer_name}'")
-                    return
+                    self.logger.error(f"Empty response list for Decision Table '{developer_name}'")
+                    return False
             elif isinstance(response, dict):
                 result = response
             else:
                 raise TypeError(f"Unexpected response type: {type(response)}")
 
-            # Process the result.
-            #
-            # ⚠ isSuccess means the action was ACCEPTED, not that the table was rebuilt —
-            # refreshDecisionTable is asynchronous. This used to print "Refresh Process
-            # Success: True" and then "Refresh Status: Queued" on the very next line, a
-            # self-contradicting pair that an operator scrolling a 32-step build log reads
-            # as "done". This is the path EVERY refresh_dt_* task runs, so the honest
-            # wording matters more here than in the manual task.
-            #
-            # ⚠ Fail closed on the status. Salesforce documents the output as Queued or
-            # Failed, so treat only an explicit Queued as evidence of acceptance; a missing,
-            # empty or unrecognised Status is NOT evidence and is reported as a failure.
-            #
-            # ⚠ Sentinel AFTER the strip. A whitespace-only Status is truthy, so
-            # `or 'Unknown'` never fires and .strip() leaves '' — the operator reads
-            # "Status:  (expected 'Queued')" and learns nothing. Kept identical to the
-            # same gate in rlm_manage_decision_tables.py; the two must not drift.
+            # Only an explicit Queued counts; kept identical to manage_decision_tables.
+            # Why: .cursor/skills/decision-tables/lifecycle-and-refresh.md → The CCI refresh tasks → Queued is not refreshed.
             success = result.get('isSuccess')
             status = ((result.get('outputValues') or {}).get('Status') or '').strip() or 'Unknown'
             if success and status.lower() == 'queued':
                 self.logger.info(
                     f"Refresh queued for Decision Table '{developer_name}' - Status: {status}. "
-                    "Completion is asynchronous; verify with check_decision_table_freshness "
-                    "AFTER the job completes — a queued refresh has not yet advanced "
-                    "LastSyncDate, so checking now returns the PRE-refresh verdict."
+                    + queued_guidance(is_incremental)
                 )
+                return True
             elif success:
                 self.logger.error(
                     f"Decision Table '{developer_name}' was accepted but reported "
@@ -222,10 +233,11 @@ class RefreshDecisionTable(SFDXBaseTask):
                         self.logger.error(f"Error: {error}")
         else:
             self.logger.error(f"No response received for Decision Table '{developer_name}'")
+        return False
 
     # Helper to construct the request URL and headers for making API calls
     def _build_url_and_headers(self, endpoint):
-        url = f"{self.instance_url}/services/data/v{self.project_config.project__package__api_version}/{endpoint}"
+        url = f"{self.instance_url}/services/data/v{project_api_version(self.project_config, TaskOptionsError)}/{endpoint}"
         headers = {
             "Authorization": f"Bearer {self.access_token}",
             "Content-Type": "application/json",
@@ -234,7 +246,18 @@ class RefreshDecisionTable(SFDXBaseTask):
 
     # Make an HTTP request using the requests library and handle the response
     def _make_request(self, method, url, **kwargs):
-        response = requests.request(method, url, **kwargs)
+        # Why: .cursor/skills/decision-tables/lifecycle-and-refresh.md → The CCI refresh tasks → Dropped connections.
+        for attempt in range(1, CONNECTION_ATTEMPTS + 1):
+            try:
+                response = requests.request(method, url, timeout=120, **kwargs)
+                break
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+                if attempt == CONNECTION_ATTEMPTS:
+                    raise
+                self.logger.warning(
+                    f"{method.upper()} {url} failed ({exc}); retrying ({attempt}/{CONNECTION_ATTEMPTS - 1})"
+                )
+                time.sleep(2 * attempt)
         if response.ok:
             return response.json()
         else:

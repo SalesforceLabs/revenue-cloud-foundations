@@ -4,49 +4,62 @@ Standard scratch-org definitions live here (`orgs/*.json`) and in `orgs/internal
 for instance-specific shapes. Trialforce template pointers are separate — see
 [`orgs/tfid/README.md`](tfid/README.md).
 
+**Building your own scratch org?** Use `ent` (`cci org scratch ent <alias>`), or `dev` for a
+Developer Edition org. The files in `orgs/internal/` pin a Salesforce instance, which
+needs a Dev Hub that can create orgs there (assume yours cannot), and
+the `orgs/tfid/*` files point at Trialforce templates you cannot create orgs from without
+access to them. The instance-pinned and template rows in the tables below are for maintainers.
+
 Most files are wired to a CCI org alias under `orgs:` in `cumulusci.yml`
-(`cci org scratch <alias> <name>`). Two are not, and are used ad hoc via the
-`sf` CLI (`sf org create scratch -f orgs/<file>.json`):
+(`cci org scratch <alias> <name>`). Three are not: `feature.json` and `release.json` (CumulusCI's
+built-in org names), and `dev-mfg.json`, which is used ad hoc via the `sf` CLI
+(`sf org create scratch -f orgs/<file>.json`):
 
 | File | Wired to a CCI alias? |
 |------|----------------------|
 | `beta.json`, `dev.json`, `ent.json` | Yes (`beta`, `dev`, `ent`) |
-| `orgs/internal/*.json` | Yes (`dev-r1`, `dev-sb0`, `ent-r1`, `ent-sb0`, `ent-sdb*`, `ent-datacloud`) |
+| `orgs/internal/*.json` | Yes (`dev-r0`, `dev-r1`, `dev-sb0`, `ent-r0`, `ent-r1`, `ent-sb0`, `ent-sdb*`, `ent-datacloud`) |
 | `feature.json`, `release.json` | Not under `orgs:` — these are CumulusCI's built-in org names, resolved by convention |
-| `dev-mfg.json`, `dev-mfg-previous.json` | **No** — ad hoc only |
+| `dev-mfg.json` | **No** — ad hoc only |
 
-## The `release` field — relative to the dev hub, and not pinnable
+## Which shape to use
 
-`dev-mfg-previous.json` is the only definition that sets `release`. It is worth
-understanding before you use it, because the value is **relative to whatever
-release the dev hub is on**, not a fixed version:
+Most shapes share `ent.json`'s Revenue Cloud settings and differ only in edition, a feature or two,
+or a pinned `instance`. Every `orgs/internal/*.json` file except `ent-datacloud` and `ent-sdb39` is
+its base file (`ent.json` or `dev.json`) plus `instance`. `ent-datacloud` and `dev-mfg` carry
+different *settings*, not just features, so don't treat either as "ent plus a feature". Compare any
+two with `diff <(jq -S 'del(.instance)' a.json) <(jq -S 'del(.instance)' b.json)`.
 
-```json
-"release": "previous"
-```
+| Shape | Edition | Differs from `ent.json` (ignoring `instance`) | Use it when |
+|---|---|---|---|
+| `ent` (`ent.json`) | Enterprise | — | The default shape for a full build. |
+| `beta`, `feature`, `release` | Enterprise | Nothing: identical | Building under one of those org names. |
+| `dev` (`dev.json`) | Developer | Edition; no `SalesCloudEinstein` | You need a Developer Edition org. Builds detect it through `org_config.org_type` (AGENTS.md → PR Review Focus Areas → Edition flags). |
+| `ent-r0`, `ent-r1`, `ent-sb0`, `ent-sdb6`, `ent-sdb9`, `ent-sdb27` | Enterprise | Nothing; each pins an `instance` | You need a particular instance, for example one already on the release you're testing. This repo's live verifications are usually built on `ent-sb0`. |
+| `ent-sb0-jp` | Enterprise | Pins `ent-sb0`'s `instance`; `country` `JP`, so the org's corporate currency is JPY | Verifying the `qb/ja` data plans, which price in JPY. |
+| `ent-sdb39` | Enterprise | Pins an `instance`; adds `LargeTransactionPilot` | Comparing large deals with the pilot. A `large_stx` build doesn't need it. Without it, large-deal pricing fails; whether the pilot changes that is untested. The build never bills large deals, with or without it ([build guide](../docs/guides/prepare-rlm-org-build-guide.md), Large Sales Transaction). |
+| `ent-datacloud` | Enterprise | No `instance`; adds `CustomerDataPlatform`, `CustomerDataPlatformLite` and `customerDataPlatformSettings`; **lacks** `agentPlatformSettings`, `industriesSettings` and `omniStudioSettings` | Data Cloud (Data 360) work. |
+| `dev-r0`, `dev-r1`, `dev-sb0` | Developer | As `dev`; each pins an `instance` | The `dev` shape on a particular instance. |
+| `dev-mfg` (ad hoc) | Enterprise | A Manufacturing feature set (`IndustriesManufacturing*`, `IndustriesMfgRebates`, `IndustriesMfgTargets`, analytics, AI providers), several `ent` features dropped, `enableOptionalPricebook: true` (`ent` has false), and most `revenueManagementSettings` absent (no group ramp, ramp deals, transaction processor, advanced create-orders-from-quote), plus no agent-platform, industries, OmniStudio, Omni-Channel, forecasting, email-template or security settings | The manufacturing (mfg) work only. |
 
-`ScratchOrgInfo.Release` is a picklist whose only values are **`Current`**,
-**`Preview`**, and **`Previous`** (verified by describe against the 264 dev hub
-at v68.0). **There is no way to pin a numeric release** — `"release": "260"` is
-not expressible, so "make this file explicitly target 260" is not an available
-option.
+## The `MaxBundleDepth:5` feature value
 
-The consequence is that the release this file yields moves every time the dev hub
-moves:
+Every `features` array in this directory (and `config/project-scratch-def.json`)
+carries `MaxBundleDepth:5`. It raises the PCM `MaxBundleDepth` org value from its
+scratch-org default of 3 to 5 (the highest value this repo uses; the platform ceiling was not traced) so the
+**QuantumBit - OmniRack DC42 Series** bundle's 6-product, 5-link nesting (in
+the `qb-pcm` SFDMU plan) loads in full. Without it, 56 of this plan's 234
+`ProductRelatedComponent` rows (per the plan's tracked record count — see
+`datasets/sfdmu/qb/en-US/qb-pcm/README.md`) fail with
+`bundle or set levels would exceed 3`; SFDMU logs the failure and the build
+carries on, so the gap is easy to miss. Live-verified against a fresh scratch org
+in [PR #516](https://github.com/bgaldino/rlm-base-dev/pull/516) (234/234 rows
+loaded, no depth error). `orgs/tfid/*.json` files are template pointers with no
+`features` array, so the value does not apply there; see
+`.cursor/skills/troubleshooting/data-and-deploy-errors.md` → **SFDMU Data Loading Errors** for the
+failure mode and `datasets/sfdmu/qb/en-US/qb-pcm/README.md` for the dataset side.
 
-| Dev hub release | `release: previous` yields |
-|-----------------|---------------------------|
-| 262 | 260 |
-| **264 (current)** | **262** |
-
-So the file name means "one release behind the hub", which is still accurate — the
-assumption that it meant *260 specifically* is what went stale. If you need a
-particular older release, the mechanism does not exist; use an existing org on
-that release instead.
-
-Read the other direction, this is the **only** way to provision a fresh org on the
-prior release. With no 262 dev hub remaining, `release: previous` on the 264 hub is
-how a fresh 262 comparison org gets created — which the deferred `erd-data.json`
-refresh needs (it requires a fresh 264 org *and* a fresh 262 org to cross-validate;
-see `.cursor/skills/schema-validation/SKILL.md`). Keep the mechanism available even
-if this particular manufacturing-shaped file is not the right vehicle for it.
+If you add a new scratch org definition under `orgs/`, carry this value forward —
+no Setup UI or Metadata API surface was found to raise it after the org is built,
+so a persistent org (sandbox, DE) that still needs it probably needs a Salesforce
+Support case rather than a repo change.

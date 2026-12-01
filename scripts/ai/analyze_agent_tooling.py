@@ -15,8 +15,11 @@ Design contract:
     ``check`` gate runs with no third-party dependencies. The ``check`` gate
     self-verifies this invariant.
   * PyYAML, when installed, is loaded lazily (via importlib, guarded against
-    import failure) to enrich ``report``/``coverage``. Without it, a
-    conservative line-oriented fallback is used.
+    import failure) to parse the skill manifest for ``report``. Without it, a
+    line-oriented fallback is used. The fallback recognises skill paths only
+    under ``.cursor/skills/`` and generated sub-files only under
+    cci-orchestration, which is all the current manifest declares, so both give
+    the same summary today.
   * Written artifacts are deterministic (no embedded wall-clock timestamps) so
     scheduled regeneration only produces a diff on a real change.
 
@@ -284,7 +287,9 @@ def parse_manifest_fallback(text: str) -> dict[str, Any]:
         # Top-level scalars only (no leading whitespace).
         if line[:1].isspace():
             continue
-        for key in ("manifest_version", "generated_at", "last_verified", "salesforce_release_active"):
+        # Not the active release: the manifest is its one home, and a generated snapshot of
+        # it is a second copy that goes stale at every cutover until the next regeneration.
+        for key in ("manifest_version", "generated_at", "last_verified"):
             prefix = key + ":"
             if line.startswith(prefix):
                 summary[key] = line[len(prefix):].strip().strip('"').strip("'")
@@ -336,7 +341,6 @@ def summarize_manifest(root: Path) -> dict[str, Any]:
             "manifest_version": _version_str(data.get("manifest_version")),
             "generated_at": _scalar(data.get("generated_at")),
             "last_verified": _scalar(data.get("last_verified")),
-            "salesforce_release_active": _version_str(data.get("salesforce_release_active")),
             "skill_count": len(skill_ids),
             "skill_ids": sorted(str(s) for s in skill_ids),
             "skill_paths": sorted(str(p) for p in skill_paths),
@@ -349,7 +353,6 @@ def summarize_manifest(root: Path) -> dict[str, Any]:
         "manifest_version": _version_str(fb.get("manifest_version")),
         "generated_at": fb.get("generated_at"),
         "last_verified": fb.get("last_verified"),
-        "salesforce_release_active": _version_str(fb.get("salesforce_release_active")),
         "skill_count": len(fb.get("skills", [])),
         "skill_ids": sorted(fb.get("skills", [])),
         "skill_paths": sorted(fb.get("skill_paths", [])),
@@ -701,6 +704,48 @@ def check_rule_table_readable(root: Path) -> CheckResult:
     return CheckResult("rule table readable", ok, detail)
 
 
+def check_rule_owners(root: Path) -> CheckResult:
+    """Fail when a skill-mapped rule's owner could not be inferred.
+
+    Also fails on a rule file that isn't valid UTF-8: ``read_text`` turns it
+    into an empty string, so it would otherwise be collected with no globs or
+    safeguards and pass every check silently.
+    """
+    unreadable = []
+    for rule_path in sorted((root / RULES_ROOT).glob("*.mdc")):
+        try:
+            rule_path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            unreadable.append(f"{rel(rule_path, root)} ({exc.__class__.__name__})")
+    if unreadable:
+        return CheckResult("rule owners", False, "unreadable rule file(s): " + "; ".join(unreadable))
+    try:
+        rules = collect_rules(root)
+    except Exception as exc:
+        # Fail, not skip: the rule-table check only inventories filenames and the
+        # README, so an unreadable .mdc would otherwise pass with no owner checked.
+        return CheckResult("rule owners", False, f"could not collect rules: {exc}")
+    unmapped = [f"{r.name} -> {r.equivalent_skill}" for r in rules if r.owner == UNMAPPED_OWNER]
+    if unmapped:
+        return CheckResult("rule owners", False,
+                           "no OWNER_KEYWORDS entry for: " + "; ".join(unmapped))
+    # A keyword can also match the wrong owner (a generic one shadowing a specific
+    # one), which the unmapped test can't see. The recommended rules declare their
+    # owner, so check inference agrees with every declaration.
+    mismatched = []
+    for rec in RECOMMENDED_SKILL_RULES:
+        inferred = infer_owner(rec.suggested_rule, rec.skill_path)
+        if inferred != rec.owner:
+            mismatched.append(f"{rec.suggested_rule} -> {inferred} (declared {rec.owner})")
+    if mismatched:
+        return CheckResult("rule owners", False,
+                           "OWNER_KEYWORDS infers the wrong owner for: " + "; ".join(mismatched))
+    defaulted = sum(1 for r in rules if not r.equivalent_skill and r.owner == DEFAULT_OWNER)
+    return CheckResult("rule owners", True,
+                       f"{len(rules)} rule owners assigned: {len(rules) - defaulted} inferred, "
+                       f"{defaulted} stand-alone defaulted to {DEFAULT_OWNER}")
+
+
 # Launch checks deliberately share the existing stdlib-only baseline entry point.
 AGENTS_MAX_BYTES = 25_000
 NAVIGATION_ROOTS = (
@@ -830,6 +875,169 @@ def check_instruction_budget(root: Path) -> CheckResult:
         return CheckResult("root instruction budget", False, str(exc))
     return CheckResult("root instruction budget", 0 < size <= AGENTS_MAX_BYTES,
                        f"{AGENTS_PATH}: {size:,} bytes; repository ceiling {AGENTS_MAX_BYTES:,} (not a client context limit)")
+
+
+AGENTS_INDEX_HEADING = "## AI Agent Skill Index"
+AGENTS_INDEX_HEADING_RE = re.compile(r"^## AI Agent Skill Index[ \t]*$", re.MULTILINE)
+SKILL_ROUTER_PATH = f"{SKILLS_ROOT}/README.md"
+LIST_ITEM_RE = re.compile(r"[ \t]*[-*+][ \t]")
+
+
+def markdown_section(text: str, heading_re: re.Pattern) -> str | None:
+    """The body under the heading heading_re matches, up to the next heading of any level.
+
+    Fenced code is stripped first, so a heading or listing inside a fence never counts.
+    None when the heading is missing.
+    """
+    text = strip_fenced_code(text)
+    heading = heading_re.search(text)
+    if heading is None:
+        return None
+    body = text[heading.end():]
+    next_heading = re.search(r"^#{1,6}\s", body, re.MULTILINE)
+    return body[:next_heading.start()] if next_heading else body
+
+
+def agents_index_tokens(agents_text: str) -> list[str] | None:
+    """Code spans in the AGENTS.md index list, or None when the section is missing.
+
+    The index is a compact list of code spans: a bare skill name (`pricing-setup`), a
+    path under a skill (`cci-orchestration/custom-task-authoring.md`) or another repo
+    path (`docker/README.md`). Only list items, with the indented lines they wrap onto,
+    before the next heading of any level are read, so a name that appears only in prose
+    or in a following subsection (the Script Reference owner column, say) is not listed.
+    """
+    section = markdown_section(agents_text, AGENTS_INDEX_HEADING_RE)
+    if section is None:
+        return None
+    items, in_item = [], False
+    for line in section.splitlines():
+        if LIST_ITEM_RE.match(line):
+            in_item = True
+        elif not (in_item and line[:1] in (" ", "\t") and line.strip()):
+            in_item = False
+            continue
+        items.append(line)
+    return [token.strip() for token in re.findall(r"`([^`\n]+)`", "\n".join(items))]
+
+
+SKILL_ROUTER_HEADING_RE = re.compile(r"^## Skill Router[ \t]*$", re.MULTILINE)
+
+
+def router_skill_names(router_text: str) -> set[str]:
+    """Skills linked as `<name>/SKILL.md` in the README's `## Skill Router` section.
+
+    Links elsewhere in the README (prose, the File-Specific Rules table) and in fenced
+    code do not count, so deleting a skill's router row cannot pass on a stray link.
+    """
+    text = strip_fenced_code(router_text)
+    heading = SKILL_ROUTER_HEADING_RE.search(text)
+    if heading is None:
+        return set()
+    body = text[heading.end():]
+    next_heading = re.search(r"^## ", body, re.MULTILINE)
+    section = body[:next_heading.start()] if next_heading else body
+    return set(re.findall(r"\]\(([a-z0-9][a-z0-9-]*)/SKILL\.md\)", section))
+
+
+def check_skill_index_parity(root: Path) -> CheckResult:
+    """The AGENTS.md index and the router each cover every skill, and the index names nothing stale.
+
+    AGENTS.md carries only names; the router carries the "I need to..." intent. Each is
+    useless for discovery if it silently drops a skill, and a renamed or deleted skill
+    left in the index sends agents to a file that does not exist.
+    """
+    expected = {p.name for p in _skill_dirs(root) if (p / "SKILL.md").is_file()}
+    try:
+        tokens = agents_index_tokens((root / AGENTS_PATH).read_text(encoding="utf-8"))
+        router_names = router_skill_names((root / SKILL_ROUTER_PATH).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError) as exc:
+        return CheckResult("skill index parity", False, str(exc))
+    failures = []
+    if tokens is None:
+        failures.append(f"{AGENTS_PATH}: no '{AGENTS_INDEX_HEADING}' section")
+    else:
+        listed, unknown = set(), set()
+        for token in tokens:
+            rel = token[len(SKILLS_ROOT) + 1:] if token.startswith(f"{SKILLS_ROOT}/") else token
+            first = rel.split("/", 1)[0]
+            if "/" not in rel and rel in expected:
+                listed.add(rel)
+            elif "/" in rel and first in expected and (root / SKILLS_ROOT / rel).exists():
+                listed.add(first)
+            elif first in expected or not (root / token).exists():
+                unknown.add(token)
+        if expected - listed:
+            failures.append(f"{AGENTS_PATH} index is missing {sorted(expected - listed)}")
+        if unknown:
+            failures.append(f"{AGENTS_PATH} index names unknown skills or missing paths {sorted(unknown)}")
+    if expected - router_names:
+        failures.append(f"{SKILL_ROUTER_PATH} router is missing {sorted(expected - router_names)}")
+    return CheckResult("skill index parity", bool(expected) and not failures,
+                       "; ".join(failures) if failures
+                       else f"{len(expected)} skills listed in the AGENTS.md index and linked from the router"
+                       if expected else "no skills found")
+
+
+SCRIPT_REFERENCE_HEADING_RE = re.compile(r"^### Script Reference[ \t]*$", re.MULTILINE)
+# scripts/<dir>/ folders with a tracked README.md that need no Script Reference row, each with
+# the reason. Empty today; add an entry here rather than weakening the check.
+SCRIPT_REFERENCE_EXEMPT: dict[str, str] = {}
+
+
+def script_reference_tokens(agents_text: str) -> list[str] | None:
+    """Code spans in the AGENTS.md Script Reference table rows, or None when the section is missing.
+
+    Only table rows (lines starting with `|`) before the next heading of any level count, so
+    a folder named in prose or in a later section is not listed.
+    """
+    section = markdown_section(agents_text, SCRIPT_REFERENCE_HEADING_RE)
+    if section is None:
+        return None
+    rows = [line for line in section.splitlines() if line.lstrip().startswith("|")]
+    return [token.strip() for token in re.findall(r"`([^`\n]+)`", "\n".join(rows))]
+
+
+def check_script_reference_parity(root: Path) -> CheckResult:
+    """Every scripts/<dir>/ with a tracked README.md has an AGENTS.md Script Reference row.
+
+    The Script Reference routes an agent from a script folder to the skill that documents its
+    flags; a folder missing from it sends the agent to guess. A row naming a path under
+    scripts/ that Git does not track is stale, even if it exists in the working tree.
+    """
+    name = "script reference parity"
+    try:
+        result = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", "scripts"],
+                                capture_output=True, text=True, check=True)
+        tokens = script_reference_tokens((root / AGENTS_PATH).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, subprocess.CalledProcessError) as exc:
+        return CheckResult(name, False, f"cannot read the Script Reference or the Git index: {exc}")
+    folders, tracked = set(), set()
+    for path in result.stdout.split("\0"):
+        parts = path.split("/")
+        if len(parts) >= 2:
+            tracked.add(parts[1])  # a tracked file or folder directly under scripts/
+        if len(parts) == 3 and parts[2] == "README.md":
+            folders.add(parts[1])
+    if tokens is None:
+        return CheckResult(name, False, f"{AGENTS_PATH}: no '### Script Reference' section")
+    # `scripts/ux/*` and `scripts/ai/query_erd.py` name a folder, `scripts/validate_x.py` a file.
+    named = {token.split("/")[1].rstrip("*") for token in tokens if token.startswith("scripts/")} - {""}
+    failures = []
+    missing = sorted(folders - named - set(SCRIPT_REFERENCE_EXEMPT))
+    if missing:
+        failures.append(f"{AGENTS_PATH} Script Reference is missing "
+                        f"{[f'scripts/{m}/' for m in missing]} (add a row, or an exemption with its reason)")
+    stale = sorted(named - tracked)
+    if stale:
+        failures.append(f"{AGENTS_PATH} Script Reference names untracked paths {[f'scripts/{s}' for s in stale]}")
+    exempt_listed = sorted(set(SCRIPT_REFERENCE_EXEMPT) & named)
+    if exempt_listed:
+        failures.append(f"exempt but also listed: {exempt_listed}; drop the exemption")
+    return CheckResult(name, bool(folders) and not failures,
+                       "; ".join(failures) if failures
+                       else f"{len(folders)} script folders with a README are in the Script Reference"
+                       if folders else "no scripts/<dir>/README.md found")
 
 
 def check_native_skill_links(root: Path) -> CheckResult:
@@ -1010,12 +1218,128 @@ def _inline_link_matches(text: str, destination: re.Pattern):
         index += 1
 
 
+def _markdown_anchors(text: str) -> set[str]:
+    """Fragments a Markdown file offers: GitHub heading slugs and explicit name/id anchors.
+
+    Slugs are lowercase and matched case-sensitively. That is a repo convention: links
+    must use the generated slug, so a miscased fragment is reported even though
+    GitHub may lowercase fragments on navigation. Known limits: headings inside
+    blockquotes or list items, setext headings, ``<hN id>`` ids and fences indented
+    four or more spaces inside lists are not recognized, so links to them are
+    reported as unresolved (use an explicit ``<a name>`` anchor instead).
+    """
+    anchors: set[str] = set()
+    seen: dict[str, int] = {}
+    fence = None
+    for line in text.splitlines():
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if marker:
+            if fence is None:
+                fence = marker[1]
+            elif marker[1][0] == fence[0] and len(marker[1]) >= len(fence):
+                fence = None
+            continue
+        if fence:
+            continue
+        anchors.update(re.findall(r"""<a\s[^>]*?(?:name|id)=["']([^"']+)["']""", line))
+        heading = re.match(r"^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$", line)
+        if heading:
+            label = re.sub(r"<[^>]+>", "", re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", heading[1]))
+            slug = re.sub(r"[^\w\- ]", "", re.sub(r"[`*]", "", label).lower()).replace(" ", "-")
+            count = seen.get(slug, 0)
+            seen[slug] = count + 1
+            anchors.add(slug if not count else f"{slug}-{count}")
+    return anchors
+
+
+def _has_unmatched_code_span(text: str) -> bool:
+    """True when a backtick run has no closing run of the same length (CommonMark).
+
+    Backslash escapes and HTML comments apply only outside code spans; inside a span
+    the text is literal. Whichever of a span or a comment starts first wins.
+    """
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text) and text[index + 1] in "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~":
+            index += 2
+        elif text.startswith("<!--", index) and "-->" in text[index + 4:]:
+            index += 4 + text[index + 4:].index("-->") + 3
+        elif char == "`":
+            length = len(re.match(r"`+", text[index:])[0])
+            closer = next((m for m in re.finditer(r"`+", text[index + length:]) if len(m[0]) == length), None)
+            if closer is None:
+                return True
+            index += length + closer.end()
+        else:
+            index += 1
+    return False
+
+
+def _unbalanced_list_code_spans(text: str) -> list[int]:
+    """Line numbers of list items whose paragraph has an unmatched code-span backtick.
+
+    An unclosed code span in a list item swallows or splits what follows (a heading
+    meant as part of an inline-code label becomes live). The paragraph is the item line
+    plus following non-blank lines until a blank line, fence, heading, blockquote or
+    next list item. Backtick runs are matched by length and backslash escapes apply
+    only outside spans (CommonMark), so a span such as a lone backslash is balanced.
+    HTML comments outside spans are skipped; fenced blocks (also inside list items) are
+    skipped. Limits: a comment that spans a blank line or is unterminated is not
+    skipped, and nested list indentation is not modeled.
+    """
+    item = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
+    stop = re.compile(r"^ {0,3}(?:#{1,6}[ \t]|>|(?:[-*+]|\d+[.)])\s)")
+    found: list[int] = []
+    fence = None
+    start = None
+    lines: list[str] = []
+    in_paragraph = False  # a non-item paragraph is open (only a bullet or "1." interrupts it)
+
+    def close() -> None:
+        nonlocal start
+        if start is not None and _has_unmatched_code_span("\n".join(lines)):
+            found.append(start)
+        start = None
+
+    for number, line in enumerate(text.splitlines(), 1):
+        marker = re.match(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(`{3,}|~{3,})", line)
+        if marker:
+            close()
+            in_paragraph = False
+            if fence is None:
+                fence = marker[1]
+            elif marker[1][0] == fence[0] and len(marker[1]) >= len(fence):
+                fence = None
+            continue
+        if fence:
+            continue
+        if not line.strip():
+            close()
+            in_paragraph = False
+            continue
+        if start is not None and stop.match(line):
+            close()
+        if start is None and item.match(line) and (not in_paragraph or re.match(r"^\s*(?:[-*+]|1[.)])\s", line)):
+            start, lines = number, []
+            in_paragraph = False
+        elif start is None:
+            in_paragraph = True
+        if start is not None:
+            lines.append(line)
+    close()
+    return found
+
+
 def check_skill_navigation_links(root: Path) -> CheckResult:
     """Check local file targets in inline links and reference definitions.
 
     Scope is the public entry points plus canonical skill Markdown, not the whole
-    reference corpus. Fragments, external URLs and private artifact targets are
-    explicitly excluded; this is not a general Markdown renderer/link crawler.
+    reference corpus. A fragment on a Markdown target must match one of its headings
+    (GitHub slug rules, duplicates numbered) or an explicit name/id anchor. External
+    URLs and private artifact targets are excluded; this is not a general Markdown
+    renderer/link crawler. The same pass flags list items with an unbalanced
+    code-span backtick (see ``_unbalanced_list_code_spans``).
     """
     from urllib.parse import unquote, urlsplit
 
@@ -1023,6 +1347,7 @@ def check_skill_navigation_links(root: Path) -> CheckResult:
     sources.update((root / SKILLS_ROOT).rglob("*.md"))
     failures = []
     checked = private = 0
+    anchor_cache: dict[Path, set[str]] = {}
     # Angle-bracket paths may contain spaces; bare paths allow balanced parentheses
     # one level deep. Optional titles are separate from the destination.
     destination = r"(<(?:\\[^\n]|[^<>\\\n])*?>|(?!<)(?:[^\s()\\]|\\.|\([^()\n]*\))+)"
@@ -1034,19 +1359,22 @@ def check_skill_navigation_links(root: Path) -> CheckResult:
     reference = re.compile(r"^ {0,3}\[(?:\\.|[^\]\\\n])+\]:[ \t]*(?:\n[ \t]*)?" + destination, re.M)
     for path in sorted(sources):
         try:
-            text = _markdown_prose(path.read_text(encoding="utf-8"))
+            raw = path.read_text(encoding="utf-8")
+            text = _markdown_prose(raw)
         except (OSError, UnicodeError) as exc:
             failures.append(f"{rel(path, root)}: unreadable ({exc})")
             continue
+        failures.extend(f"{rel(path, root)}:{n}: unbalanced backtick in a list item (unclosed code span)"
+                        for n in _unbalanced_list_code_spans(raw))
         for match in [*_inline_link_matches(text, inline), *reference.finditer(text)]:
             raw_target = match[1][1:-1] if match[1].startswith("<") else match[1]
             target = re.sub(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])", r"\1", raw_target)
             try:
                 parts = urlsplit(target)
-                if parts.scheme or parts.netloc or not parts.path:
+                if parts.scheme or parts.netloc or not (parts.path or parts.fragment):
                     continue
                 local = unquote(parts.path)
-                resolved = (root / local.lstrip("/") if local.startswith("/") else path.parent / local).resolve()
+                resolved = (root / local.lstrip("/") if local.startswith("/") else path.parent / local).resolve() if local else path.resolve()
             except (OSError, RuntimeError, ValueError) as exc:
                 failures.append(f"{rel(path, root)}: invalid link {target}: {exc}")
                 continue
@@ -1059,8 +1387,20 @@ def check_skill_navigation_links(root: Path) -> CheckResult:
             checked += 1
             if not resolved.exists():
                 failures.append(f"{rel(path, root)}: missing local link target {target}")
+            elif parts.fragment and resolved.suffix == ".md" and resolved.is_file():
+                if resolved not in anchor_cache:
+                    try:
+                        anchor_cache[resolved] = _markdown_anchors(resolved.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeError):
+                        anchor_cache[resolved] = set()
+                fragment = unquote(parts.fragment)
+                if fragment not in anchor_cache[resolved]:
+                    if fragment.lower() in anchor_cache[resolved]:
+                        failures.append(f"{rel(path, root)}: fragment '{fragment}' does not match the generated slug in {target} (repo requires lowercase)")
+                    else:
+                        failures.append(f"{rel(path, root)}: no heading or anchor '#{fragment}' exists in {target}")
     return CheckResult("skill navigation links", not failures,
-                       "; ".join(failures) if failures else f"{checked} local file targets resolve; {private} private artifact links excluded; fragments/external URLs not checked")
+                       "; ".join(failures) if failures else f"{checked} local link targets and their fragments resolve and no list item has an unbalanced code-span backtick; {private} private artifact links excluded; external URLs not checked")
 
 
 def run_baseline_checks(root: Path) -> list[CheckResult]:
@@ -1074,8 +1414,11 @@ def run_baseline_checks(root: Path) -> list[CheckResult]:
         check_readme_explains_check_modes(root),
         check_skill_subfile_registration(root),
         check_rule_table_readable(root),
+        check_rule_owners(root),
         check_skill_discovery_metadata(root),
         check_native_skill_links(root),
+        check_skill_index_parity(root),
+        check_script_reference_parity(root),
         check_instruction_budget(root),
         check_skill_navigation_links(root),
     ]
@@ -1428,7 +1771,6 @@ def render_report_markdown(a: Analysis) -> str:
         f"- Present: **{m.get('present', False)}**",
         f"- Manifest version: `{m.get('manifest_version')}`",
         f"- Last verified: `{m.get('last_verified')}`",
-        f"- Active Salesforce release: `{m.get('salesforce_release_active')}`",
         f"- Manifest skill count: **{m.get('skill_count', 0)}**",
     ]
     for sid in m.get("skill_ids", []) or []:
@@ -1447,8 +1789,9 @@ def render_report_markdown(a: Analysis) -> str:
     lines += [
         "", "## Notes", "",
         "- Generated by `scripts/ai/analyze_agent_tooling.py report`.",
-        "- The analyzer needs no third-party dependencies. With PyYAML installed, "
-        "manifest reporting is richer; otherwise a line-oriented fallback is used.",
+        "- `report` needs no third-party dependencies. It parses the skill manifest "
+        "with PyYAML when installed, otherwise with a line-oriented fallback that "
+        "gives the same summary for the current manifest.",
         "",
     ]
     return "\n".join(lines)
@@ -1590,17 +1933,21 @@ HIGH_RISK_PATHS: tuple[HighRiskPath, ...] = (
 )
 
 # Matched in order against "<rule name> <skill path>", first hit wins, so keep more
-# specific keywords ahead of ones they contain. A rule whose skill has no entry here
-# falls back to "Repository Integration" (see infer_owner) — which is right for the
-# stand-alone rules but silently mislabels a rule that maps to a skill, so add an entry
-# whenever a rule starts pointing at a skill not covered below.
+# specific keywords ahead of ones they contain. A stand-alone rule (no skill) with no
+# match gets DEFAULT_OWNER. A rule that maps to a skill with no match gets
+# UNMAPPED_OWNER instead, and the `rule owners` check fails on it, so the miss is
+# reported rather than defaulted: add an entry here when that happens.
 OWNER_KEYWORDS: tuple[tuple[str, str], ...] = (
     ("sfdmu", "SFDMU Data Plans"), ("cci", "CCI Orchestration"), ("apex", "Apex"),
     ("lwc", "Lightning Web Components"), ("ux", "UX Assembly"), ("robot", "Robot Testing"),
+    # Ahead of the generic "doc", which these names contain.
+    ("revenue-cloud-docs", "Revenue Cloud Docs"), ("document-generation", "Document Generation"),
     ("doc", "Doc Consistency"), ("schema", "Schema Validation"), ("release", "Release Enablement"),
     ("business", "Business APIs"), ("pmos", "PMOS Integration"),
     ("context", "Context Service"),
 )
+DEFAULT_OWNER = "Repository Integration"
+UNMAPPED_OWNER = "Unassigned (no OWNER_KEYWORDS entry)"
 
 
 def extract_frontmatter(text: str) -> str:
@@ -1717,11 +2064,16 @@ def parse_rule_table(markdown: str) -> dict[str, dict[str, Any]]:
 
 
 def infer_owner(rule_name: str, skill_path: str) -> str:
+    """Owner for a rule; UNMAPPED_OWNER when a skill-mapped rule has no keyword.
+
+    Only a stand-alone rule (no ``skill_path``) falls back to DEFAULT_OWNER.
+    Defaulting a skill-mapped rule would report an owner nobody determined.
+    """
     haystack = f"{rule_name} {skill_path}".lower()
     for keyword, owner in OWNER_KEYWORDS:
         if keyword in haystack:
             return owner
-    return "Repository Integration"
+    return UNMAPPED_OWNER if skill_path else DEFAULT_OWNER
 
 
 def glob_covers(rules: list[RuleInfo], candidate: str) -> bool:

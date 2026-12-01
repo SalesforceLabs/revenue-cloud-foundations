@@ -99,13 +99,22 @@ debugging a run.
 
 1. **An enabled version cannot be modified or deleted.** A mutation runs
    **deactivate → PATCH → reactivate**.
-2. **Reactivation is idempotent.** A full-graph PATCH whose body carries
-   `enabled: true` re-activates the version itself, so the task checks the
-   current `IsActive` and skips a redundant reactivation (which would otherwise
-   hit the enabled-version guardrail). Handled by `_set_version_active`.
+2. **Reactivation is explicit.** The CCI task sends `enabled: false` in the
+   full-graph PATCH, restores readable step labels while the version is inactive,
+   then activates once. `_set_version_active` still checks `IsActive` to avoid
+   a redundant update if another path already activated the version.
 3. **PATCH is not atomic.** A failed (400) PATCH still commits the parts it
    accepted, so on failure the task **leaves the version deactivated** and raises
-   loudly rather than re-enabling a half-mutated procedure.
+   loudly rather than re-enabling a half-mutated procedure. Once it has confirmed
+   the version is off, it reactivates the procedure plans it cascaded off (an
+   inactive plan silently skips its procedures; an active plan over an inactive
+   version fails loudly). The plans stay off when `activate_after` is false, or
+   when the version can't be confirmed off (the tool assumes a failed PATCH
+   might leave the version half-written or active, a precaution that was not traced;
+   an active plan routing pricing to it is [inferred]). It gives
+   a restore command for each record the run left inactive, except a version a
+   failed PATCH may have half-written, which must be re-imported first (other
+   inactive plan versions are listed for inspection only).
 4. **Version `id` handling differs by verb.** A PATCH (replace) body **must keep**
    the version-level `id` (from the `ExpressionSetVersion` sObject) so the server
    matches the version in place. A POST (create) of a new ES **must omit** the
@@ -164,6 +173,7 @@ handle the first three automatically.
 | Error / condition | Meaning | Resolution |
 |---|---|---|
 | `An enabled Expression Set Version cannot be updated/deleted.` | The version is active; Connect won't modify or delete an active version. | Deactivate first (the tasks do this). |
+| `INVALID_INPUT: An expression set version with the name <label> exists in this expression set. Specify a unique version name and try again.` on a replace PATCH | The set has several versions and the PATCH would give a version a label another version already carries: the payload's version was rebound onto a different version (a 264 org: payload `_V1`, target the executing v4; it partially applied before failing), or another version shares the target's label — measured on 264 (2026-11-24) even for a one-version payload aimed at the target; or an overlay sends every version and its GET returns one name for two of them (measured on 264, 2026-11-25, also after an sObject update had made their `Name` values differ). An import payload with the target first and the other version renamed failed instead with `duplicate value found: CalculationProcedureId`. | Both importers refuse every multi-version shape except a one-version payload for the targeted version whose label no other version shares, and both overlay surfaces refuse versions whose names are not unique, before any write. Edit one version with `scripts/expression_sets/set_step_formula.py`; see the expression-sets skill → *Multi-version orgs*. |
 | `The resourceInitializationType is set to null and cannot be changed.` | `ExpressionSet.ResourceInitializationType` is **immutable once set**, and the PATCH body's value must equal the stored value. GET reports `Off` even when the stored sObject field is `null` (common on seeded procedures), so copying GET output sends `Off` against a stored `null`. | Align the stored field once before PATCH (`_ensure_resource_initialization_type`). For a new ES, set it correctly at create time. *(Immutability observed empirically on 262.)* |
 | `Specify a valid formula … Syntax error. Found '&'` (flat) / `INVALID_INPUT: Error processing JSON` (nested) | HTML-escaped values (`&quot;`/`&#39;`) reached the engine's value parser. The nested case surfaces as an opaque "Error processing JSON" because the failure is in a deeper parse path. | Normalize entities before sending (`normalize_html_entities`, default on). |
 | `Specify a valid data type for the … variable` (on POST create) | A context-node parameter's data type can't resolve because `contextDefinitions[].id` was omitted from a create payload. | Keep `contextDefinitions[].id` on a POST. |
@@ -175,7 +185,7 @@ handle the first three automatically.
 | `JSON_PARSER_ERROR: Unrecognized field "label"` on a Connect POST/PATCH | The Connect `ExpressionSetInputRepresentation` has **no** `label` field (like `developerName` / top-level `id`, it is rejected on input). | Never send `label` to Connect. Set labels only via the Tooling `Metadata` path. See [Step names vs. labels](#step-names-vs-labels). |
 | `INVALID_INPUT: Enter an API Name … Spaces and consecutive underscores aren't allowed.` on a Connect POST/PATCH | A step `name` contained spaces; `name` is validated as an API Name (it is the `parentStep` foreign key). | Keep `name` identifier-safe (underscores are the only legal separator); put the human-readable text in `label` via Tooling. See [Step names vs. labels](#step-names-vs-labels). |
 | `INVALID_INPUT: A context variable with the name '<Name>' already exists.` on a Connect POST/PATCH | A step's **output** variable was declared **twice** — implicitly by the step's own output param (`section-N-output` / `formula-section-N-output`) *and* again in `addVariables`. A step output is materialized implicitly; listing it in `addVariables` double-registers it. | `addVariables` is for **input** version variables only (Constants the new steps consume). Never list a step output there. `validate_overlay` catches this at authoring time. |
-| `INVALID_INPUT: You can add the Discount Distribution Service element only before the Rounding Rules and Aggregate elements …` on a Connect POST/PATCH | **Misleading — it names DDS but the real trigger is a `FormulaBasedPricing` step placed *after* the aggregate/DDS/rounding tail block.** A top-level formula step *before* the tail is accepted (it just reads stale, pre-reprice operands); one *after* the aggregation band — where the operands would be fresh — is rejected with this message. So a header-scope formula on aggregate outputs has no slot that is both accepted and fed fresh values. | Don't add a trailing formula step on top of aggregates. Compute the value with an earlier aggregate/derivation step, or with a Salesforce formula field on the record. See `authoring-and-overlays.md` → *Step ordering*. |
+| `INVALID_INPUT: You can add the Discount Distribution Service element only before the Rounding Rules and Aggregate elements …` on a Connect POST/PATCH | **Misleading — it names DDS, but the trigger is any step other than Aggregate Price or Rounding Values ordered *after* the DDS step** (typically a `FormulaBasedPricing` step appended after the aggregates). The check runs only when the procedure has a DDS. In a DDS procedure, a top-level formula *before* DDS is accepted but reads stale, pre-reprice aggregate operands, so a header-scope formula on aggregate outputs has no slot that is both accepted and fed fresh values. | Don't add a trailing formula step on top of aggregates. Compute the value with an earlier aggregate/derivation step, or with a Salesforce formula field on the record. See `.cursor/skills/pricing-procedures/procedure-anatomy-and-ordering.md` → *Rule 1*. |
 
 > A real mutation failure can still be reported as an opaque server error by the
 > PATCH/POST handler, so when a failure is opaque, **bisect the
@@ -225,7 +235,7 @@ Revenue Cloud.
 is authored in Constraint Modeling Language via the
 Configurator Constraint Builder / CML editor — the `steps[]`/`parentStep` model
 and Connect-overlay tooling documented here **do not apply** to it. See the
-`cml_*` dev-guide articles and the Configurator Help suite. Deep CML coverage is
+`cml-*` dev-guide articles and the Configurator Help suite. Deep CML coverage is
 out of scope for this reference.
 
 **Not Revenue Cloud** (engine-supported, other clouds/verticals):
@@ -308,7 +318,10 @@ Shipped examples: `datasets/expression_set_overlays/map_line_item.json` (flat,
 single step) and `discount_distribution.json` (nested — three `ListGroup` parents
 each with an `AdvancedListFilter` + `AssignmentElement` child, followed by the
 `DiscountDistributionService` element, **plus** 4 `Constant_DDS_*` version
-constants in `addVariables`).
+constants in `addVariables`), and `approval_flags.json` (nested — a reset
+`ListGroup` that clears every line, followed by three band `ListGroup`s, each
+with an `AdvancedListFilter` + `AssignmentElement` child, plus 8 Constants in
+`addVariables`).
 
 Environment-specific examples belong under
 `docs/references/expression-set-overlay-examples/`, not the shipped overlay
@@ -547,8 +560,10 @@ JSON blob** into the element editor — there is no documented API path.
   → referenced `DecisionTable`s. Keyed by **version Id** (`9QM`); the `9QL`
   variant returns `INVALID_ID_FIELD`.
 - **Tooling base:** `{instance}/services/data/v68.0/tooling/sobjects/ExpressionSetDefinitionVersion`
-- **Token for manual API checks:** `yes | sf org auth show-access-token --target-org <sf_alias>`,
-  or pull `instanceUrl`/`accessToken` from `sf org display --json`.
+- **Token for manual API checks:** `yes | sf org auth show-access-token --target-org <sf_alias>`
+  (add `--json` to read `result.accessToken`). Take only `instanceUrl` from
+  `sf org display --json`: since sf 2.136.8 its `accessToken` is redacted unless
+  `SF_TEMP_SHOW_SECRETS=true`. In Python, `scripts/sf_token.py`'s `org_auth(alias)` returns both.
 - **Validate a payload offline:** `python scripts/ai/validate_expression_set.py <file.json> [--overlay|--definition]`
 
 Endpoints target **264 / v68.0**; the observed behavior was verified on **262 /

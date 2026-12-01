@@ -13,37 +13,34 @@ pipeline and work with any AI coding agent.
 
 ### `query_erd.py`
 
-CLI tool for querying the Revenue Cloud data model stored in
-`docs/erds/erd-data.json` — Release 264 (Winter '27, API v68.0): 263
-objects, 4,252 platform fields, 674 verified relationship edges (custom
-fields excluded). The same JSON also exposes 1,148 reference fields in
-total — see the "Reference Fields" line in `query_erd.py stats` for the
-distinction. Avoids loading the 30K-line JSON file directly into AI
-context.
+CLI tool for querying the integrated Revenue Cloud and Contracts CLM model.
+It combines `docs/erds/erd-data.json` with the separately sourced
+`docs/erds/contracts-erd-data.json` — Release 264 (Winter '27, API v68.0):
+305 objects, 4,736 platform fields, 1,164 verified relationship edges across
+10 domains (custom fields excluded). The combined view also exposes 1,026
+reference fields — see the "Reference Fields" line in `query_erd.py stats`.
+Avoids loading the schema JSON files directly into AI context.
 
-⚠ **These figures are hardcoded prose with no generator behind them**, so a refresh
-staled every copy at once — the 262→264 pass missed this file, and `stats` printed
-264 figures while the line above still said 262. Four files carry them:
+The integrated count is hardcoded prose and is checked against both source datasets
+and the checked-in viewer. The Revenue Cloud base counts remain documented in the
+data-model and ERD reference pages; this CLI describes the combined viewer model.
+
+The core Revenue Cloud counts remain documented in the reference files below; this file describes the combined viewer model:
 
 | File | Carries | Gated by `tests/test_erd_doc_counts.py` |
 |---|---|---|
-| `scripts/ai/README.md` (this file) | objects, fields, relationships, **and `1,148` reference fields** | the triple, yes; `1,148`, **no** |
+| `scripts/ai/README.md` (this file) | combined viewer objects, fields, relationships, and reference fields | the combined triple and reference-field total, yes |
 | `docs/erds/README.md` | objects, fields, relationships | yes, prose **and** the Statistics bullets |
 | `.cursor/skills/revenue-cloud-data-model/SKILL.md` | objects, fields, relationships | yes |
 | `.cursor/skills/schema-validation/SKILL.md` | objects, fields, relationships | yes |
 
-**`python tests/test_erd_doc_counts.py` now gates the triple in all four**, per site
-rather than in aggregate, so a file that reworded or renamed its citation fails instead
-of quietly leaving the audit. The wrapped citation above — `263` on one line, `objects,
-4,252 platform fields…` on the next — is exactly the shape that escaped the first
-version of that check, so keep the phrase within three lines. Still unchecked, and
-still needing the manual sweep: the **`1,148` reference-field total**, which this file
-and `.cursor/skills/schema-validation/SKILL.md` both carry (the table above used to call
-this file its only copy — it is not, and a reader who trusted that would sweep one of the
-two); the org-describe pair (254 objects / 3,913 fields); and the orphan/gap baselines.
+`python tests/test_erd_doc_counts.py` checks the base citations in the three core
+reference pages and checks this file's combined viewer total against both JSON sources.
+Reference-field totals and the org-describe pair remain separate figures from the
+viewer totals; do not substitute one for another.
 
-`query_erd.py stats` is the generated source for all of them — reconcile against it,
-not against another doc.
+`query_erd.py stats` is the generated source for the integrated viewer counts —
+reconcile against it, not against another doc.
 
 ```bash
 python scripts/ai/query_erd.py describe Product2         # fields, relationships, domain
@@ -126,11 +123,26 @@ Two check modes:
   syntax, the stdlib-only import invariant, dependency-guidance messages,
   manifest high-level keys, generated-reference markers, that every skill
   sub-file is registered by its parent `SKILL.md`, that the File-Specific Rules
-  table is readable, and that this README documents the check modes. Exits
+  table is readable, that every rule file is valid UTF-8 and every rule mapped to
+  a skill has an `OWNER_KEYWORDS` owner. A stand-alone rule that matches no
+  keyword defaults to Repository Integration; one that matches, such as
+  `apex-classes.mdc`, takes that owner. The check also fails if a keyword infers
+  a different owner than a recommended rule declares. And it verifies that this
+  README documents the check modes. Exits
   non-zero on any failure, so it is safe to run as a CI/scheduled gate.
 
   Launch checks also enforce skill discovery metadata, exact relative native-link
-  targets and Git symlink mode, and a **25,000-byte** `AGENTS.md` ceiling. Stage
+  targets and Git symlink mode, and a **25,000-byte** `AGENTS.md` ceiling. **Skill
+  index parity** fails when a skill directory is missing from the `AGENTS.md` index
+  (code spans in list items, and the indented lines they wrap onto, of the
+  `## AI Agent Skill Index` section, before the next heading of any level and outside
+  fenced code), when that index names a skill or path that does not exist,
+  or when a skill has no `[...](<name>/SKILL.md)` link in the `## Skill Router` section of
+  `.cursor/skills/README.md` (outside fenced code). **Script reference parity** fails
+  when a `scripts/<dir>/` with a tracked `README.md` has no row in the `AGENTS.md`
+  `### Script Reference` table (code spans in table rows, outside fenced code) and no
+  entry, with its reason, in `SCRIPT_REFERENCE_EXEMPT`, or when a row names a
+  path under `scripts/` that Git does not track. Stage
   new adapter links before running the check. Symlink-less copies can use the
   documented plain-file consumption fallback, but cannot pass native-link validation.
 
@@ -153,17 +165,23 @@ Two check modes:
   Register it as a code span or Markdown link; a mention in prose does not count.
 
   The rule-table check exists because `check` is the only leg that runs on a
-  pull request. It asserts the *outcome* — rows actually parsed, and at least as
-  many as there are `.cursor/rules/*.mdc` files — rather than merely that the
-  heading is present. The failure this repo produces is "keep the heading as a
+  pull request. It asserts the *outcome* — rows actually parsed, matched to the
+  `.cursor/rules/*.mdc` files by name (no unlisted rule, no row for a missing
+  one), with every row naming a skill or an explicit stand-alone note and every
+  skill target resolving on disk — rather than merely that the heading is
+  present. The failure this repo produces is "keep the heading as a
   pointer, move the table", which parses to zero rows and would otherwise render
   a coverage matrix claiming every rule is unlisted.
 - **Full generated-reference checks** (`check --full-generated-reference-checks`)
   — additionally dry-runs `generate_cci_reference.py`, which requires
   PyYAML/CumulusCI. Skipped with clear guidance when PyYAML is absent.
 
-PyYAML, when installed, enriches the `report` and `coverage` subcommands;
-without it they degrade gracefully to a line-oriented fallback.
+PyYAML, when installed, parses the skill manifest for the `report` subcommand;
+without it a line-oriented fallback is used. The fallback recognises skill paths
+only under `.cursor/skills/` and generated sub-files only under
+cci-orchestration — all the current manifest declares — so both give the same
+summary today. `coverage`
+does not read the manifest.
 
 **Outputs:**
 - `docs/analysis/tooling-optimization-report.md` — report (`report`)
@@ -205,7 +223,7 @@ it merges.
 
 ```bash
 python scripts/ai/check_branch_scope.py --pr 370          # both signals below
-python scripts/ai/check_branch_scope.py --base origin/264 # HEAD vs an explicit base
+python scripts/ai/check_branch_scope.py --base origin/main # HEAD vs an explicit base
 ```
 
 Two signals, because the inherited work may or may not have merged yet and each
@@ -225,13 +243,14 @@ signal is blind to one of those cases:
    is invisible to both signals at once.
 
    A shared join is **symmetric**, so it cannot say by itself who inherited from
-   whom. Four exclusions keep the signal off the wrong branch, and every one was a
+   whom. Five exclusions keep the signal off the wrong branch, and every one was a
    false positive first:
 
    | skipped | why |
    |---------|-----|
-   | head already in the base | the release integration PR (`264` → `main`) has the base branch *as* its head, which otherwise flags every branch up to date with base — making a stale branch read cleaner than a current one |
-   | a fork's head | not in this checkout; the `<remote>/<branch>` fallback would resolve a fork PR on a branch named `264` to *our* `264` |
+   | head already in the base | the release integration PR (`preview/<n>` → `main`) has the base branch *as* its head, which otherwise flags every branch up to date with base — making a stale branch read cleaner than a current one |
+   | a join merged in from the other PR's base | those commits have merged there, so they are not that PR's work. A sync PR (`main` merged into `preview/<n>`; first seen in #471) shares main's merged commits with every open PR cut from `main` and was reported as stacked on all of them. Only a join reached through a merge (off this head's first-parent line) qualifies: the other base may itself be an unmerged integration branch, and a branch *built on* it still carries that work on its first-parent line, so it is still reported |
+   | a fork's head | not in this checkout; the `<remote>/<branch>` fallback would resolve a fork PR on a branch named `main` to *our* `main` |
    | a PR that targets **this** branch | that is a declared child stack. History cannot tell it from a parent: a child cut from our `B` while we advance to `C` is the same graph. Without it, a parent PR failed its own gate as soon as it took a review fix |
    | a descendant of this head | the unmoved form of the same case |
 
@@ -264,33 +283,198 @@ reinstate the exact false negative the fetch exists to prevent, and it would do 
 precisely when something is wrong (offline, dead credential). Skipping the fetch is
 still available, but only by asking for it with `--no-fetch`.
 
-Verified by `tests/test_branch_scope.py` (74 checks, throwaway repos, no network),
+Verified by `tests/test_branch_scope.py` (83 checks, throwaway repos, no network),
 which reproduces the `#264-56` shape (5 inherited + 3 own → "5 of 8"), the rebase
 that fixes it, a reworded inherited commit, a true-merged parent, a stale base
 (which reports clean — so the fetch is load-bearing), a failing fetch (exit 2), a
-slash-bearing local branch such as `release/262` that must not be fetched as a
+slash-bearing local branch such as `release/<n>` that must not be fetched as a
 remote, and the exit-code contract. Signal 2 is driven end to end through `--pr`
 against a stubbed `gh`; testing only its ancestor helper let three mutations that
 delete the signal outright pass. Emptying the PR loop, inverting the ancestor test
 at either place, dropping `stacked` from the failure condition, disabling the
-containment or fork guard, and either removing the fetch or letting it fail
+containment, other-base or fork guard (or dropping its first-parent scope), and either removing the fetch or letting it fail
 silently each fail the suite.
 
 **Used by:** `AGENTS.md` §"Merges and unintended diffs",
 `.cursor/skills/audit-review/SKILL.md` §"Step −1"
 
+### `check_commit_signatures.py`
+
+Fails a pull request that contains a commit GitHub does not mark **Verified**. Anyone
+may push unsigned commits to a work branch; a PR must contain only verified commits
+before it lands (todo 264). The ruleset's signature rule covers only `main`,
+`preview/*` and `release/*`, so this is what flags an unsigned commit on a PR branch.
+
+```bash
+python scripts/ai/check_commit_signatures.py --pr 547                          # repo from $GITHUB_REPOSITORY or the checkout
+python scripts/ai/check_commit_signatures.py --pr 547 --repo bgaldino/rlm-base-dev
+```
+
+GitHub's verdict is the source of truth: `commit.verification.verified` and `.reason`
+from `GET /repos/{owner}/{repo}/pulls/{n}/commits`. It never verifies locally, because a
+local `git verify-commit` cannot judge other contributors' keys. A failure lists each
+unverified commit's SHA, author and reason, then the fix: set up signing, and re-sign
+the PR's commits in place with CONTRIBUTING.md's recipe.
+
+That endpoint lists at most 250 commits. Above that, or when the commits listed do not
+add up to the PR's commit count, the check exits 2 rather than pass on a partial list.
+Exit 0 all verified, 1 at least one unverified, 2 usage or tool error, the same contract
+as `check_branch_scope.py`.
+
+It runs in CI only, as the `Commit signatures` step of `Mechanical checks`, on
+`pull_request` events. The local gate does not run it: it needs a PR number and the
+GitHub API. It judges only commits GitHub already has, so run it by hand *after* pushing.
+
+Verified by `tests/test_commit_signatures.py` (fixture API responses and a stub `gh`,
+no network), part of `stdlib_offline_suites`.
+
+**Used by:** `.github/workflows/pr-checks.yml` (step `Commit signatures`)
+
+### `audit_data_plans.py` (in `scripts/`)
+
+The release audit for the SFDMU plans (todo 321): every tracked plan's written declarations
+against the release's `sobject describe`. It gates on a selected field or traversal the object
+doesn't have, a value outside a restricted picklist, a required field a creating declaration
+leaves out or blank, and a plan object the describe lacks (`object-missing`); it refuses a snapshot
+whose release or API version isn't the active one; `KNOWN_FINDINGS` lists the triaged ones with their reasons. `pr_gate.py`
+runs it as `data_plan_audit`, offline against the committed
+`scripts/erd/schema_diff/<release>-plan-describe.json`, whenever a plan changes. Capturing a new
+snapshot at the start of a release is in the schema-validation skill's
+`release-data-plan-audit.md`.
+
+```bash
+python scripts/audit_data_plans.py audit                                  # committed snapshot
+python scripts/audit_data_plans.py snapshot --target-org <sf_alias> --out <path>
+```
+
+Verified by `tests/test_audit_data_plans.py`.
+
+### `check_sfdmu_layering.py`
+
+Read-only checks across every data shape's SFDMU plans (qb, q3, mfg; qb/ja counts as qb for
+which plans are compared, though its conflicts are filed as `qb/ja`), plus the
+top-level plans every build loads (scratch_data, procedure-plans, configurator-flow), which
+count as the shape `common` and are compared against all three.
+`pr_gate.py` runs it as `sfdmu_layering` whenever a plan changes.
+
+```bash
+python scripts/ai/check_sfdmu_layering.py          # exit 1 on a finding
+python scripts/ai/check_sfdmu_layering.py --list   # also print every shared and intra-shape conflict
+```
+
+- **`lookup`:** a populated `$$` lookup-reference column, which the declaration writes, that
+  SFDMU can't resolve. A `$$` lookup resolves when its parts are exactly the parent object's
+  `externalId` in the same pass; it fails when it's self-referential, when the parent is keyed
+  differently, or when the plan declares no parent for it. Known cases in plans no current
+  build loads are listed in `KNOWN_UNRESOLVED_LOOKUPS`.
+- **`shared`:** a field of a record two shapes write with different values, so the last load
+  wins. Each plan's last pass and `sourceRecordsFilter` are taken into account. The known ones
+  are in `KNOWN_SHARED_CONFLICTS`, one per record, field and pair of shapes that disagree, with
+  qb/ja apart from qb (`--list` prints them), so a pair that agrees today fails once it drifts
+  (todo 340); the
+  table in `docs/analysis/sfdmu-data-shape-layering.md` summarizes them. A new conflict, or a listed one
+  that no longer conflicts, fails.
+  The same check fails on keys two shapes create that differ only in case (SFDMU matches
+  case-sensitively; `KNOWN_CASE_COLLISIONS`), and on any `deleteOldData` on an object another
+  shape writes (`KNOWN_CROSS_SHAPE_DELETES`): unscoped, it deletes that shape's records on load;
+  a `deleteQuery` or WHERE is listed too, after a person checks that it spares them. Each list fails on a new entry or a stale one.
+  Two shapes' Updates meet on a record a third creates, and a lookup two shapes set through
+  different parent keys (qb's GL accounts by code, mfg's by name), or clears where another sets
+  it, counts as a conflict. Updates keyed differently meet through a third shape's record.
+  A written object whose rows carry none of its key can't be compared, so it's listed in
+  `KNOWN_UNKEYED_WRITES` too; a parent Id key filled by `parent_id_lookups.json` is matched on
+  its portable columns.
+- **`intra`:** a field of a record two plans of **one** shape write with different values, so a
+  reload of either plan on its own changes it (todo 337; qb-pcm and the retired
+  qb-product-images once disagreed on 155 product images). Matched as `shared` matches, and
+  labelled by plan. qb/ja isn't compared against qb/en-US, as translating qb's records is its job.
+  Known ones go in `KNOWN_INTRA_SHAPE_CONFLICTS` (empty), with the same new/stale rules.
+- **`filter`:** a `sourceRecordsFilter` the check can't evaluate (it reads `LIKE`, `=` and `<>`
+  on one column). The plan's rows would otherwise be skipped unseen, so this fails too.
+
+Verified by `tests/test_check_sfdmu_layering.py`.
+
+### `check_skill_staleness.py`
+
+Scans `.cursor/skills/**/*.md` for release drift (the `skill_staleness` pr_gate check; selected by
+changes under `.cursor/skills/`, `docs/salesforce/` or `.claude/skill-manifest.yml`). Active release
+is `salesforce_release_active` in `.claude/skill-manifest.yml`. Text is read per block (paragraph,
+list item, table row, heading, or one fenced line), so wrapped labels and pins are read whole.
+Rules: `snapshot-link` (a `docs/salesforce/<N>/...` path for an older N when the active snapshot
+has the same file, same case), `stale-pin` ("Verified on Release <N>" with N older, unless the
+block says it was not re-verified or also pins the active or a newer release, which exempts every
+pin in the block) and `help-id` (a ``[Help: `ind.x`]`` id in no snapshot, or only in an older one
+without that release number in the block; skipped for the older case when the active release has
+no Help snapshot). Newer-release paths and ids are never flagged. `<!-- staleness: allow -->`
+exempts matches touching its line; use it only for a deliberate older-release citation.
+
+```bash
+python scripts/ai/check_skill_staleness.py            # all skills; exit 1 on findings
+python scripts/ai/check_skill_staleness.py FILE...    # these files only
+```
+
+Output is `path:line: rule: message`; exit 0 clean, 1 findings, 2 tool error. Tests:
+`tests/test_check_skill_staleness.py`.
+
+### `check_do_not_rules.py`
+
+Fails on the items of AGENTS.md's **DO NOT — Safety Guards** list that a script can check
+(todo 532). Each is checked as a state of the tree, not a pattern in the diff: no base ref is
+needed, every gate mode runs it the same way, and a violation cannot sit in the tree because it
+arrived some other way. Each finding names the file, the line where there is one, and the item's
+AGENTS.md text.
+
+| Item | Check | pr_gate check |
+|---|---|---|
+| 1 post_ux | `unpackaged/post_ux/` equals a fresh `ux_tool.py assemble` of `templates/`, except the manifest's `assembled_at`. A hand edit fails, and so does a template change committed without its regenerated output. | `post_ux_generated` (needs PyYAML; selected by `templates/`, `unpackaged/post_ux/`, `scripts/ux/`, `cumulusci.yml`) |
+| 2 profiles | No `layoutAssignments` or `applicationVisibilities` in a `force-app/` profile. | `do_not_rules` (always runs) |
+| 3 objects | No `actionOverrides` in a `force-app/` object file. | `do_not_rules` |
+| 4 SFDMU | No object entry with `Insert` and `deleteOldData: true` unless its (plan, object) pair is in `APPROVED_INSERT_DELETE`. After the user approves one explicitly, add the pair there with the reason, so the approval is on the record. | `do_not_rules` |
+| 5 access token | No `.py` or `.sh` line (comments aside) naming an access token together with a target org. `tests/` is not scanned. | `do_not_rules` |
+| 6 flexipages | No `<type>EmailTemplatePage</type>` under `templates/flexipages/`. | `do_not_rules` |
+| 7 network email | No email in an `rlm.network-meta.xml` but the placeholder `rlm-network-sender@example.com`. | `do_not_rules` |
+
+Review-only, with the reason:
+
+- **8 (no commit or push to `main`, `preview/*`, `release/*`)**: a push is not in any diff or tree.
+  Branch protection and the required `Mechanical checks` status enforce it.
+- **9 (Robot dryrun is not verification)**: whether a Robot or `tasks/rlm_*.py` change is
+  behavioral, and whether a live run happened, is judgement and org state. The
+  `blocked: needs-live-verification` label is a PR fact the gate cannot read.
+
+Every rule had no finding on main and on each of the last 50 merged PRs' trees when it was added.
+
+```bash
+python scripts/ai/check_do_not_rules.py             # items 2-7; exit 1 on findings
+python scripts/ai/check_do_not_rules.py --post-ux   # item 1 (runs the assembler)
+```
+
+Exit 0 clean, 1 findings, 2 tool error. Tests: `tests/test_pr_gate.py`.
+
 ### `pr_gate.py`
 
 Runs the mechanical checks a change actually needs, and reports the status of **every**
 check — including the ones it skipped, and why. One command instead of remembering which
-of twenty-two validators a given diff should have run.
+of forty-six validators a given diff should have run.
 
 ```bash
-python scripts/ai/pr_gate.py --base origin/264   # select from the diff vs a base ref
+python scripts/ai/pr_gate.py --base origin/main   # select from the diff vs a base ref
 python scripts/ai/pr_gate.py --all               # run everything
 python scripts/ai/pr_gate.py --list              # the matrix: check, gating, deps, triggers
-python scripts/ai/pr_gate.py --requirements --base origin/264   # pip deps the selection needs
+python scripts/ai/pr_gate.py --requirements --base origin/main   # pip deps the selection needs
+python scripts/ai/pr_gate.py --requirements --stage 1 --base origin/main   # one install stage (CumulusCI first, Robot stack second)
+python scripts/ai/pr_gate.py --needs-node --base origin/main     # true when a selected check needs npm packages
 ```
+
+Any `python` can start it. When that interpreter lacks a selected check's dependency, the
+gate re-runs itself under the **gate interpreter**, the main checkout's `.venv` (also from a
+worktree), which `gate_python.py` resolves and probes. It prints a `note:` line saying so. If
+the gate interpreter is missing or incomplete, the note says why and the run continues, so
+`MISSING-DEP` reports what's absent. CI installs the selection's requirements into its own
+interpreter, so it never re-runs. Node is the exception to the re-run: the gate interpreter
+can't supply it, so a missing Node or `node_modules` (the `lwc_jest` check) goes straight to
+`MISSING-DEP`. CI sets up Node from `.nvmrc` and runs `npm ci --ignore-scripts` when
+`--needs-node` prints `true`. Setup: [local-installation.md, Step 6](../../docs/guides/local-installation.md#step-6--create-and-activate-a-virtual-environment-venv).
 
 Selection lives here rather than in a workflow's `paths:` filter because the two ways of not
 running fail in opposite directions. A workflow skipped by path filtering reports nothing, so a
@@ -302,7 +486,7 @@ not.) The same care drives four statuses that are easy to conflate:
 | status | meaning | fails? |
 |--------|---------|--------|
 | `SKIPPED` | not selected — nothing it covers changed | no, and it says so on its own line |
-| `MISSING-DEP` | selected, but a package or the interpreter floor is absent | **yes** — otherwise a broken install silently turns a gate green |
+| `MISSING-DEP` | selected, but a package, the interpreter floor, Node or `node_modules` is absent | **yes** — otherwise a broken install silently turns a gate green |
 | `ADVISORY` | runs and reports, never fails | no, and the reason is printed inline |
 | `ADVISORY-DEP` | advisory, and its dependency is absent too | no — an advisory check cannot fail for a missing dep either |
 
@@ -315,7 +499,7 @@ can live at `objectset_source/object-set-N/<Object>.csv`, an *alternative* to th
 pass only** — and only when the plan's top-level `useSeparatedCSVFiles` is `true`; pass 1 always reads
 the root regardless of the flag. Neither qualifier met, the root CSV is still owed. Both gates stay
 conditional on their own reason, so an `Upsert` object with no CSV anywhere still fails;
-`tests/test_sfdmu_csv_expectation.py` pins both directions in 217 cases. Two mechanisms make that
+`tests/test_sfdmu_csv_expectation.py` pins both directions in 234 cases. Two mechanisms make that
 pinning necessary rather than decorative. `_parse_object_configs` keeps only the *first* declaration,
 so reading the operation from the merged config would let a `Readonly` first pass silence a writable
 later pass. And the exemption has to be keyed on the **pass**, not the object: `BillingPolicy` in
@@ -351,16 +535,12 @@ exclusion is a written decision rather than an oversight. A directory claim cove
 `.py` files beneath it, since the checks that claim directories invoke pytest: a shell suite
 added under `tests/build_harness/` stays unlisted until someone runs it or records why not.
 
-`tests/test_docgen_helpers.py` is the one pytest-style suite **directly under `tests/`** — the
-two harness directories hold roughly 30 more — and it is worse
-than a suite that fails outside pytest: run as `python tests/test_docgen_helpers.py` on an
-interpreter where pytest is importable, it exits **0 having run nothing** — every test is a method
-inside one of its eleven `class Test…` bodies, and there is no `__main__` to collect them. (Where
-pytest is *not* importable it exits 1 on the `import pytest` at the top, which is the honest
-failure; the silent-pass case is the one to know about. An earlier version of this paragraph said
-the file was "all `def test_*`", which is exactly backwards — it has none at module level.) That is
-why it is invoked through pytest rather than the repo's usual `python tests/<name>.py`; the
-convention gap itself is a separate todo.
+Three pytest-style suites directly under `tests/` had no `__main__` (`test_docgen_helpers.py`,
+`test_billing_portal_config.py`, `test_create_invoice_schedulers.py`). Run as
+`python tests/<name>.py`, they used to exit **0 having run nothing**, because nothing at module
+level calls their tests. Each now ends with a `__main__` that
+hands the file to `pytest.main`, so a direct run runs them (and fails with `ImportError` where
+pytest is missing). The gate still invokes them through pytest.
 
 A check has to be selected by **every file it reads**, not only by the code it tests — the
 absence hole one level up from a missing check. Five shipped at once: a suite asserting that
@@ -407,11 +587,12 @@ the failure mode is not a failing check but a **hang**, each level re-running th
 level above it, bounded only by the nested per-check timeouts.
 
 A dependency is probed by really importing it, in a child process, not by `find_spec`. The
-distinction is not academic: CumulusCI 4.8.1 imports `fs`, which imports `pkg_resources`,
-which a Python 3.12+ venv does not have until setuptools is installed — so `find_spec` calls
-that install fine, and the breakage surfaces later as unrelated-looking suite failures. The
+distinction is not academic: CumulusCI 4.8.1 imported `fs`, which imported `pkg_resources`,
+which a Python 3.12+ venv does not have until setuptools is installed — so `find_spec` called
+that install fine, and the breakage surfaced later as unrelated-looking suite failures.
+(CumulusCI 4.10.1, now pinned, no longer depends on `fs`.) The
 `cumulusci` entry therefore probes `cumulusci.core.tasks`, the depth a task actually needs,
-and `--requirements` emits `setuptools>=75.4,<77` ahead of the CumulusCI pin whenever a
+and `--requirements` emits `setuptools>=75.4` ahead of the CumulusCI pin whenever a
 selected check needs it — the same pin `prepare-rlm-org.yml` installs. Emitting it is the
 point: installing exactly what `--requirements` prints has to *work*, or the caller gets
 `MISSING-DEP` for a dependency it just installed and has to rediscover why.
@@ -435,19 +616,22 @@ remain at every call site that bypasses `run()` — `changed_files()` caught onl
 
 Adding a guard per call site is what failed twice, so git now has one door: **`git(args,
 purpose)`** dies on a spawn failure and on a non-zero exit, and a test refuses a raw
-`subprocess.run` in any function other than the three that own a guard. A **timeout** deliberately
+`subprocess.run` in any function other than the three that own a guard. The one exception is
+`fatal=False`, which returns `None` on either failure instead. It exists for the config guard,
+which fails a changed config closed (with its diff) when git cannot read a snapshot or list the
+local branches. `None` is never mistaken for an empty answer. A **timeout** deliberately
 stays a check failure: a check that hangs is a property of the change under test, unlike an
 interpreter that will not start.
 
-What it deliberately does not cover: `check_branch_scope.py --pr <n>` itself. The matrix runs
-that checker's *tests*, which is a path-selectable thing, but the per-PR branch verification
-takes a PR number and talks to GitHub, so it belongs in the workflow (which has
-`github.event.pull_request.number`) rather than in a local, hermetic gate.
+What it deliberately does not cover: `check_branch_scope.py --pr <n>` and
+`check_commit_signatures.py --pr <n>` themselves. The matrix runs those checkers' *tests*, which
+is a path-selectable thing, but each per-PR verdict takes a PR number and talks to GitHub, so it
+belongs in the workflow (which has `github.event.pull_request.number`) rather than in a local,
+hermetic gate. A local run prints a line saying so.
 
 That workflow is `.github/workflows/pr-checks.yml`, and it runs on every pull request: it asks
 `--requirements` what the selection needs, installs exactly that, runs the gate, then runs the
-per-PR branch scope. `Mechanical checks` **is** a required status check, on `main`, `264` and
-`release/*`, pinned to the GitHub Actions app so no other actor can report a same-named check to
+per-PR branch scope and the commit-signature check. `Mechanical checks` **is** a required status check, on `main`, `preview/*` and `release/*`, pinned to the GitHub Actions app so no other actor can report a same-named check to
 satisfy it. That was a separate act from writing the workflow — repository settings, not a file here —
 and until it happened every guard below was advice.
 
@@ -468,20 +652,27 @@ trusting a green:
   the commits that edit this file. Refer to the directives by name in commit messages, never in
   their bracketed form. File contents are unaffected — the scan reads commit messages only, which
   is why the bracketed list above is safe to keep here.
-* **The two actions may be pinned by tag, and are.** `actions/checkout@v6` and
-  `actions/setup-python@v6` both move with every 6.x release — the suite accepts either a release tag
-  or a full 40-hex commit SHA, so switching to a SHA is a one-line edit that needs no rule change
-  (the first version of that rule compared the whole `uses:` string and refused the *stronger* pin), and they execute in the workspace
-  immediately before the gate — so a repointed tag could patch the scripts or shim `python`,
-  which is precisely the class the shell rules spend two hundred checks refusing. It is accepted
-  rather than solved: first-party actions, a public repo, `contents: read` plus
-  `pull-requests: read`, and no repository secrets in scope — the job's only credential is the
-  read-scoped `GITHUB_TOKEN`, which is not nothing but cannot write — so the exposure is integrity
-  under an `actions`-org compromise. Also note `setup-python` legitimately prepends to `PATH`, which is
-  the same class the `$GITHUB_PATH` rule forbids in a `run:` line — permitted only because it
-  arrives through `uses:`.
+* **The two actions are pinned to full commit SHAs.** `actions/checkout` and `actions/setup-python`
+  run in the workspace immediately before the gate, so a repointed tag could patch the scripts or
+  shim `python`, which is precisely the class the shell rules spend two hundred checks refusing.
+  Both are pinned to a commit SHA with a `# vX.Y.Z` comment, as the ESAG GitHub Actions Security
+  Guide requires, and Dependabot (`.github/dependabot.yml`) proposes updates to the pins. The
+  suite accepts only a full 40-hex SHA here. Repo-wide, `tests/test_workflow_policy.py` (in
+  `yaml_offline_suites`, selected by any change under `.github/workflows/` or `.github/actions/`)
+  reads the parsed YAML of every workflow and local action and enforces the ESAG guide's rules:
+  every `uses` pinned to a full SHA; actions only from allowed owners; least-privilege top-level
+  and job-level `permissions`; no `${{ }}` interpolated into a script; and no attacker-controlled
+  event value in an action input. So a tag can't come back even while the repository's
+  "require full-length commit SHA" setting is off. (The first version of the rule compared the whole `uses:` string
+  against `@v6` and refused the *stronger* pin; the second accepted a tag or a SHA.)
+  What remains is accepted rather than solved: a compromise of the pinned commit itself. The job
+  holds `contents: read` plus `pull-requests: read` and no repository secrets, so its only
+  credential is the read-scoped `GITHUB_TOKEN`, which is not nothing but cannot write. Also note
+  `setup-python` legitimately prepends to `PATH`, which is the same class the `$GITHUB_PATH` rule
+  forbids in a `run:` line — permitted only because it arrives through `uses:`.
 * **`merge_group` runs are not equivalent to a PR run.** A merge-queue run has no base ref, so it
-  selects `--all` and skips the branch-scope step: FOREIGN/STACKED do not run there. It is wired
+  selects `--all` and skips the branch-scope and commit-signature steps: FOREIGN/STACKED and
+  unverified commits are not checked there. It is wired
   anyway because a required check that never runs in a merge queue deadlocks the queue, and the
   triggers are now whitelisted (`pull_request` and `merge_group`, nothing else) by a check.
 * **`workflow_dispatch` was removed, and the reason generalises.** A manual run publishes a check
@@ -489,8 +680,9 @@ trusting a green:
   dispatch on a PR's head SHA does not sit beside the PR's verdict, it *replaces* it. Anyone with
   write access could publish that check with no commit and no review. It could not turn a *failing*
   gate green — a dispatch selects `--all`, a superset of any `--base` selection, so whatever failed
-  fails again — but it skips the branch-scope step, which is gated on `pull_request`, so a FOREIGN or
-  STACKED finding or a persistent tool error there is cleared by one button. Convenience for
+  fails again — but it skips the branch-scope and commit-signature steps, which are gated on
+  `pull_request`, so a FOREIGN or STACKED finding, an unverified commit, or a persistent tool error
+  there is cleared by one button. Convenience for
   re-running a check does not buy that. The same argument rules out `push` and any other event that can carry a
   PR head SHA, which is why the trigger list is a whitelist rather than a blacklist.
 
@@ -516,18 +708,21 @@ it the violation, because on a correct file a working rule and a blind one retur
 answer. This file is densely commented precisely because each setting matters, which is what
 made the first version of three separate guards vacuous.
 
-A full `--all` run is 22 checks in about 17 seconds, of which the branch-scope *suite*
-(`tests/test_branch_scope.py`) is 8 —
-so the gate costs roughly one branch-scope run more than nothing, and a typical docs-only
-selection is a couple of seconds. That timing is measured on a machine where two of the twenty-two
-(`docgen_suite`, `harness_suites`) are blocked on optional dependencies and so contribute nothing, which
-is worth naming rather than leaving the reader to assume all twenty-two ran: with those installed the
-number is higher.
+A full `--all` run is 46 checks in about 100 seconds, of which the branch-scope *suite*
+(`tests/test_branch_scope.py`) is about 14. A typical docs-only selection is about 7 seconds, most
+of it the two checks that then ran on every change: `release_refs`, which reads every tracked text
+file (about 3), and `agent_tooling`. Measured 2026-10-11, with twenty-five checks then, on a workstation where every
+one ran, because no optional dependency was missing; a machine blocked on one (`docgen_suite` or
+`harness_suites`) reports it rather than counting it, and its total is lower.
 
-Verified by `tests/test_pr_gate.py` (702 checks, throwaway repos, no network — hermetic for all but
-one, the fixture that runs the real gate and so selects the real `skill_manifest` check, which
-resolves sibling repos by absolute path and therefore fails in a detached worktree), which
-drives the verdict rather than the helpers. Every mutation below is confirmed to fail the
+The four always-run checks added since: `private_refs` (one `git grep` of the private-tree
+citations) takes under a second, `dockerignore` about three (measured 2026-11-10),
+`api_version_pins` (`bump_api_version.py --check`) about one (measured 2026-11-24), and
+`do_not_rules` under a second (measured 2026-11-29).
+
+Verified by `tests/test_pr_gate.py` (939 checks, throwaway repos, no network; it passes in a
+detached worktree too, because `skill_manifest` resolves this repo to the checkout it runs in),
+which drives the verdict rather than the helpers. Every mutation below is confirmed to fail the
 suite: a prefix trigger loosened to a substring match, a two-dot diff, a runtime failure
 reclassified as advisory, a gating failure that still exits 0, a missing dependency counted
 as a skip or relabelled `SKIPPED`, the unclaimed-suite check blinded or its new suite left
@@ -544,7 +739,7 @@ empty stdout, indistinguishable from a clean tree, so it would drop uncommitted 
 the selection and, in the CCI-reference check, report "no drift" and pass — `--untracked-files=all`
 dropped, the setuptools co-requirement dropped or emitted after the package that needs it,
 a directory claim swallowing shell suites again, `pyproject.toml` removed from either
-pytest-driven check's triggers, each of the twenty-two trigger lists narrowed back off an input its
+pytest-driven check's triggers, each of the forty-six trigger lists narrowed back off an input its
 check reads or a script it runs, and each of the four read-enumeration shapes stopped being recognised (directory
 arguments unexpanded, rooted single segments unseen, chain prefixes unfiltered, a root
 directory counted as a read). The rest of the corpus — the figure given below, counted
@@ -1316,7 +1511,7 @@ anywhere between the changed-file list and the selected list shows up as a check
 compared, not its last word; and the payload is checked under both selectors. Two survivors admit no
 behavioural refutation at all — `os.path.isdir("/opt/hostedtoolcache")` is true on a runner and false
 everywhere else, so no local observation contradicts it. For those the answer is a smaller surface rather
-than a cleverer rule: the three regions that decide a verdict are fingerprinted, and any edit to them
+than a cleverer rule: the four regions that decide a verdict are fingerprinted, and any edit to them
 fails until a reader re-approves it, on the same reasoning as `EXPECTED`. The general lesson is the one
 the sweep corpus was built on and had never been applied here: a rule about an artifact needs a mutation
 of that artifact to have any evidence behind it, and for twenty-two waves the artifact under test was the
@@ -1382,7 +1577,7 @@ forced this paragraph, which is what "changes only by updating `VERDICT_REGIONS`
 
 The corpus is kept for that reason — 147 mutations, 106 loosening probes, 47
 correct-edit assertions and 17 gate-script probes across six files — but **not in
-this repository**: it lives at `.agents/artifacts/sweeps/`, which `.gitignore` excludes, because this
+this repository**: it lives at `.agents/artifacts/topics/sweeps/`, which `.gitignore` excludes, because this
 project keeps agent working output out of the public tree and because these files mutate the very
 workflow CI runs. So that figure is a local result, reproducible from any checkout that carries the
 corpus and not from a fresh clone; promoting the corpus to a tracked harness under `tests/` is an open
@@ -1410,8 +1605,8 @@ harnesses to the worktree runner is the last open item there.
 One corollary is worth stating separately, because it makes a passing suite actively misleading:
 **never condition a guard on the token it guards.** The exit-propagation rule was written
 `if "while" in shell:`, so deleting the retry loop deleted its own check. Nothing failed except the
-total-count invariant — and that invariant's message says "update EXPECTED deliberately", which is
-precisely what someone would do next. The rule is now unconditional. Any assertion of the form
+total-count invariant — and that invariant's message then said "update EXPECTED deliberately", which
+is precisely what someone would do next. The rule is now unconditional. Any assertion of the form
 "if the feature is present, check the feature" has the same defect and should be read as absent.
 The first round of mutations found two live holes in these tests,
 both in the gap between a helper returning the right value and the gate acting on it. The
@@ -1435,7 +1630,7 @@ suite.
 
 **Used by:** `AGENTS.md` §"Pre-merge checklists". The workflow that runs it on every PR is
 `.github/workflows/pr-checks.yml`, added by `#264-58`; `Mechanical checks` is a **required** status
-check on `main`, `264` and `release/*` (repository settings, applied separately from the workflow).
+check on `main`, `preview/*` and `release/*` (repository settings, applied separately from the workflow).
 
 ---
 
@@ -1449,10 +1644,13 @@ check on `main`, `264` and `release/*` (repository settings, applied separately 
   the gate), and CI pins `python-version: "3.13"` and exercises only that one
   version — so nothing is tested on 3.10.
 - **PyYAML** — required by `generate_cci_reference.py` (a YAML generator) and
-  used to enrich `skill_manifest.py` and `analyze_agent_tooling.py`
-  (available in the CCI venv). `skill_manifest.py` and
-  `analyze_agent_tooling.py` degrade to a stdlib-only fallback when it is
-  absent; `analyze_agent_tooling.py check` never needs it.
+  used by `skill_manifest.py` and `analyze_agent_tooling.py` when present
+  (available in the CCI venv). Both fall back to a stdlib-only parser when it
+  is absent: `skill_manifest.py`'s fallback handles a subset of YAML, while
+  `analyze_agent_tooling.py report` gives the same summary for the current
+  manifest. `analyze_agent_tooling.py check` never imports PyYAML; only its
+  opt-in `--full-generated-reference-checks` leg needs it, and is skipped
+  without it.
 - No other external dependencies
 
 ---

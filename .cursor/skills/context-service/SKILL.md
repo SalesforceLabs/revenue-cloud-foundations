@@ -34,8 +34,7 @@ expression-set steps that consume it. This skill is consumable by any AI agent
 
 1. **Route by task.** *Extend* a standard context → `extend_context_*` /
    `extend_standard_context`. *Apply an additive plan* → `apply_context_*` /
-   `manage_context_definition`. *Deploy tracked metadata* →
-   `deploy_context_definitions`. *Inspect / validate* → the helper scripts in
+   `manage_context_definition`. *Inspect / validate* → the helper scripts in
    `scripts/context_service/` (Deliverable of this skill). See the routing table below.
 2. **Extend, don't clone.** An *extended* definition (custom layer on a standard
    base) auto-upgrades via Sync and preserves the base's mandatory mappings; a
@@ -68,9 +67,9 @@ expression-set steps that consume it. This skill is consumable by any AI agent
    `manage_context_definition -o validate_only true` (or `-o dry_run true`), then
    run with `verify` on.
 7. **Plans live in `datasets/context_plans/<Name>/manifest.json`** →
-   `contexts/<plan>.json`. The 6 active plans (`Billing`,
-   `ConstraintEngineNodeStatus`, `DocGen`, `PartnerAccount`, `PrmPricing`,
-   `RampMode`) are known-good; `archive/` is legacy — do not apply it.
+   `contexts/<plan>.json`. The 7 active plans (`Approvals`, `Billing`,
+   `ConstraintEngineNodeStatus`, `DocGen`, `mfg`, `PartnerAccount`,
+   `PrmPricing`) are known-good; `archive/` is legacy — do not apply it.
 8. **Hierarchical DocGen needs an explicit child FK mapping.** A child node
    creates `ParentReference`; map it to the child SObject's lookup to its parent
    (for example, `QuoteLineItem.QuoteId`). For a Context Service DGP, pass the
@@ -80,29 +79,38 @@ expression-set steps that consume it. This skill is consumable by any AI agent
    (rules 1–8) is design-time schema; a runtime *instance* is hydrated from
    records, queried, and persisted back. A runtime `contextId` is a
    **request-scoped** opaque cache handle (UUID/hex — never prefix-validate it)
-   that (at the default REQUEST scope) does **not** survive across separate calls.
+   that (at the default REQUEST scope) does **not** survive across separate calls (REQUEST
+   contexts are never stored; only SESSION ones are, and Place Sales Transaction takes one back
+   as `contextDetails`; see `runtime-and-persistence.md`).
    The runtime helper scripts exist **to debug/validate runtime behavior**, not as
    a production runtime (engines like pricing/DocGen/BRE hydrate their own
    contexts). `context_session.py` sequences create→use→persist→delete from one
-   Python process with a `data` payload from `build_hydration_data.py`, but it is
-   **not** a scope workaround — each step is a separate `sf api request`, so
-   chaining create→query→persist across them still needs `--context-scope SESSION`
-   (pilot) or a reused `--context-id` (see rule 10). Full lifecycle, scoping, and
+   Python process with a `data` payload from `build_hydration_data.py`. Each step is
+   still a separate `sf api request`, so it selects SESSION scope when
+   `--query`/`--persist`/`--update-attr`/`--write-tag`/`--keep` is given (REQUEST would expire
+   between steps); SESSION scope may be gated on some orgs (rule 10). Full lifecycle, scoping, and
    TTL in `runtime-and-persistence.md`.
-10. **On a normal GA org, Apex (or one Flow) is the only working runtime path.**
-   Multi-call REST can't complete the lifecycle — `query-record`/`query-tags` are
-   pilot-gated and a REQUEST-scoped `contextId` doesn't survive between separate
-   calls. Keep hydrate → query → (update) → persist in **one request** via Apex
+10. **Apex or one Flow is the portable runtime path; on some orgs SESSION REST also works.**
+   Multi-call REST at REQUEST scope can't complete the lifecycle (the `contextId`
+   doesn't survive between separate calls), and some orgs gate SESSION and
+   `query-record`/`query-tags` (262 measurement; the 264 re-measure is in
+   `runtime-and-persistence.md`). Keep hydrate → query → (update) → persist in **one request** via Apex
    `Context.IndustriesContext` or one Flow (GA `IndustriesContext` perm only). See
    `runtime-and-persistence.md` → *Start here* for the copy-paste snippet + the
-   pilot-gate detail.
+   gate detail.
 11. **Runtime hydration gotcha + tag namespace.** In the `data` payload,
     `businessObjectType` must be the **mapped SObject name** (e.g. `Quote`),
     **not** the context-node name (`SalesTransaction`) — a node-name value
     hydrates **zero** records silently (`isSuccess:true`).
     `build_hydration_data.py` emits the mapped name. Tag names are a **distinct
     namespace** from attribute names (attr `Quantity` → tag `LineItemQuantity`) —
-    query by tag name, read off the definition.
+    query by tag name, read off the definition. A pricing run that fails with
+    `Invalid tag attribute name key: [<name>]` means a tag the procedure reads
+    is not on the definition. Causes, in the order to check: (1) the context
+    attribute or tag was never applied in the target org; (2) the feature's
+    context plan was not wired into, or not run by, the build flow; (3) the
+    plan points at the wrong definition or mapping; (4) an attribute name was
+    used where the tag name is required.
 12. **Persist is asynchronous → confirm via `AsyncOperationTracker`, not the
     `referenceId`.** The `referenceId` **IS the `AsyncOperationTracker.Id`**, so
     poll `SELECT Id,Status,Response FROM AsyncOperationTracker WHERE Id =
@@ -135,14 +143,14 @@ expression-set steps that consume it. This skill is consumable by any AI agent
   (`ContextDefinition` is a single atomic MDAPI unit, `childXmlNames: []`).
 - **DO NOT** run an `Override` upgrade/Sync expecting it to be safe — Override is
   **destructive** (deletes custom artifacts). Prefer `Sync`.
-- **DO NOT** treat `force-app/main/default/contextDefinitions/` as
-  auto-generated — it is **tracked** metadata deployed by
-  `deploy_context_definitions`. Prefer plans + tasks for additive changes.
+- **DO NOT** deploy the `.contextDefinition` files in
+  `docs/references/context-definitions/`. They are reference-only, pre-264 snapshots, and because a
+  definition deploys as one atomic unit, a deploy would delete attributes 264 added. Use plans + tasks.
 - **DO NOT** assume a runtime `contextId` survives across separate `sf`/CLI
-  invocations — it is request-scoped (rule 9), and `context_session.py` does not
-  change that (its steps are separate `sf api request`s too). If a standalone
+  invocations — it is request-scoped (rule 9). The standalone scripts default to REQUEST;
+  `context_session.py` selects SESSION when a later step is requested. If a standalone
   `query`/`persist`/`delete` fails not-found, the REQUEST-scoped instance expired;
-  re-create with `--context-scope SESSION` (pilot) / enable the org's
+  re-create with `--context-scope SESSION` (may be gated on some orgs) / enable the org's
   Instance-Reuse setting, or run the whole lifecycle from Apex/one Flow (rule 10).
   And **DO NOT** confuse `delete_context_instance.py` (evicts a runtime instance
   / clears the runtime schema cache) with `delete_context.py` (deactivates /
@@ -153,6 +161,7 @@ expression-set steps that consume it. This skill is consumable by any AI agent
 | I need to... | Do this |
 |--------------|---------|
 | Extend a standard context (add a custom layer) | `extend_context_*` task (or `extend_standard_context` with `name`/`baseReference`); see `authoring-and-lifecycle.md` → extend-vs-clone |
+| Add a new custom attribute a procedure will read (field, attribute, Quote and Order rows, tag) | `authoring-and-lifecycle.md` → *Procedure: add a new custom attribute* |
 | Apply an additive attribute/tag/mapping plan | `apply_context_*` task, or `manage_context_definition -o plan_file <manifest>`; preflight first (Quick Rule 6) |
 | Create a brand-new custom definition | Plan with `"create": true` + `developerName`/`label` (e.g. DocGen); `manage_context_definition` |
 | Understand an org's mapping / hydration | `python scripts/context_service/definition/describe_context.py --target-org <sf_alias> --developer-name <name>` |
@@ -165,10 +174,9 @@ expression-set steps that consume it. This skill is consumable by any AI agent
 | Apply a plan **without** CCI (sf-CLI, same plan logic as `manage_context_definition`) | `python scripts/context_service/definition/apply_context_plan.py --target-org <sf_alias> --plan-file <manifest> --dry-run` first; drop `--dry-run` to mutate. Prefer the CCI task for build work |
 | Deactivate a definition, or hard-delete a definition / custom artifacts | `python scripts/context_service/definition/delete_context.py --target-org <sf_alias> --developer-name <name>` (deactivate is the default); hard delete needs `--confirm-delete` (+ `--deactivate-first`, deletes are blocked while active). Destructive |
 | Make one granular in-place edit to an existing definition (flip `isTransient`, re-point the default mapping, add/remove a tag, bind an attribute to a field) | `python scripts/context_service/definition/mutate_context.py --target-org <sf_alias> --developer-name <name> --set-transient <Node.Attr> <bool> \| --set-default-mapping <name> \| --add-tag <Node.Attr> <tag__c> \| --add-mapping <Node.Attr> <mapping> <sObjectField> \| --remove-tag <tag>` — previews unless `--confirm`; modifies/deletes need `--deactivate-first --reactivate` (the pure inserts `--add-tag` / `--add-mapping` run on an active version). `--add-mapping` is the sibling-safe way to bind one attribute — the only clean way to add a **root**-node binding (whole-body PATCH can't express it) |
-| Deploy tracked `contextDefinitions/` metadata | `deploy_context_definitions` |
 | Upgrade after a release (Sync) | `authoring-and-lifecycle.md` → upgrade/Sync (`upgradeMode` Sync/Preview/Override) |
 | Build the runtime **hydration payload** (the `data` object) for a definition | `python scripts/context_service/instance/build_hydration_data.py --target-org <sf_alias> --developer-name <name> [--mapping-name NAME] [--node NAME] --out records.json` — read-only skeleton; fill in ids (values optional, id-only hydrates from the org). Add `--from-record <id> [--node NAME]` for a ready-to-run **id-only** payload (parent + children hydrate server-side). `businessObjectType` is the **mapped SObject** name, resolved from the chosen mapping (default mapping unless `--mapping-name`) |
-| Run the full **runtime** lifecycle (hydrate → query → persist) end-to-end | `python scripts/context_service/instance/context_session.py --target-org <sf_alias> --developer-name <name> --data-file records.json --context-scope SESSION --query [--persist --target-mapping-name <m>]` — the script sequences the steps but each is a separate `sf api request`, so `--context-scope SESSION` (pilot) or a reused `--context-id` is required to chain query/persist after create; on a GA org `--query`/`--persist` need `ContextServicePilot` (else use Apex, rule 10). See `runtime-and-persistence.md` |
+| Run the full **runtime** lifecycle (hydrate → query → persist) end-to-end | `python scripts/context_service/instance/context_session.py --target-org <sf_alias> --developer-name <name> --data-file records.json --query [--persist --target-mapping-name <m>]` — the script sequences the steps, each a separate `sf api request`, and selects SESSION scope when any of `--query`, `--persist`, `--update-attr`, `--write-tag`, `--keep` is given (a reused `--context-id` also works). SESSION is gated by `SessionScopeContext`, shipped with `ContextServicePilot`, on some orgs; where it is gated, use Apex (rule 10). See `runtime-and-persistence.md` |
 | Create / query / persist / delete a runtime instance **individually** (reuse-on org or debugging) | `create_context_instance.py` (`--id-only`) → `query_context_instance.py --context-id <id>` → `persist_context_instance.py --context-id <id> --target-mapping-id <11j…>` → `delete_context_instance.py --context-id <id>` |
 | Read hydrated attribute values by **tag** at runtime | `python scripts/context_service/instance/query_context_instance.py --target-org <sf_alias> --context-id <id> --tags <TAG …> [--leaner]` |
 | Clear a definition's cached **runtime schema** (force re-read after a mapping change) | `python scripts/context_service/instance/delete_context_instance.py --target-org <sf_alias> --clear-schema-cache --developer-name <name>` |
@@ -187,19 +195,18 @@ generated list; all in group *Revenue Lifecycle Management*):
 |------|-------|---------|
 | `extend_context_*` (sales_transaction, product_discovery, cart, billing, asset, fulfillment_asset, collection_plan_segment, rate_management, rating_discovery, contracts, contracts_extraction) | `rlm_extend_stdctx.ExtendStandardContext` | Extend the named standard context; `activate: true` by default |
 | `extend_standard_context` | `rlm_extend_stdctx.ExtendStandardContext` | Generic extend: `name`, `baseReference`, `defaultMapping`, `startDate`, `contextTtl`, optional `plan_file` |
-| `apply_context_ramp_mode` / `_constraint_engine_node_status` / `_prm_pricing` / `_billing_order` / `_docgen` | `rlm_context_service.ManageContextDefinition` | Apply the named additive plan; `deactivate_before: false`, `activate: true` |
+| `apply_context_approvals` / `_constraint_engine_node_status` / `_prm_pricing` / `_billing_order` / `_docgen` | `rlm_context_service.ManageContextDefinition` | Apply the named additive plan; `deactivate_before: false`, `activate: true` |
 | `manage_context_definition` | `rlm_context_service.ManageContextDefinition` | Generic apply: `plan_file` (required), `developer_name`/`context_definition_id`, `activate`, `dry_run`, `deactivate_before`, `validate_only`, `verify` |
-| `deploy_context_definitions` | `cumulusci.tasks.salesforce.Deploy` | Deploy `force-app/main/default/contextDefinitions/` |
 
 Helper scripts (`scripts/context_service/`, split into `definition/` design-time and
 `instance/` runtime subpackages — the first block below is offline/read-only, the
 second **mutates/destroys** (live-proven, for one-off exploration & updates), and
-the third is the **runtime instance** lifecycle (verify-live, pilot caveats); see
+the third is the **runtime instance** lifecycle (verify-live, gate caveats); see
 the directory `README.md` and `runtime-and-persistence.md`):
 
 | Script | Org? | Purpose |
 |--------|------|---------|
-| `validate_context_plan.py` | No (offline) | Lint plan JSON: enums, required keys, limits, `__c` rule, `primaryDomainObject` |
+| `validate_context_plan.py` | No (offline) | Lint plan JSON: enums, required keys, limits, `__c` rule, `primaryDomainObject`, Quote/Order lens parity for custom attributes |
 | `list_contexts.py` | Read-only | One row per definition: name, active version, isActive, isUpgradeAvailable |
 | `describe_context.py` | Read-only | Pretty-print one definition: version → nodes → attrs → mappings → hydration |
 | `trace_context.py` | Read-only | Trace field↔tag↔attribute both directions (hydration/persistence, gated by intents + fieldType); `--field`/`--tag`/`--attribute`/`--unmapped` |
@@ -210,19 +217,19 @@ the directory `README.md` and `runtime-and-persistence.md`):
 | `delete_context.py` | **Destructive** | Deactivate (default) or hard-delete a definition / custom artifacts. Hard delete is opt-in (`--confirm-delete`); three pre-flight guards (inheritance / active-state / dependents) refuse a bad delete. Orchestration in `_delete.py`. No production delete task exists |
 | `mutate_context.py` | **Mutates** | One granular in-place edit to an existing definition: `--set-transient` / `--set-default-mapping` / `--add-tag` / `--add-mapping` / `--remove-tag`. Previews unless `--confirm`; op-specific inheritance + active-state guards (the pure inserts `--add-tag` / `--add-mapping` run on an active version). `--add-mapping` binds one attribute→field via SObject-REST POST (sibling-safe; the only clean root-node binding). Orchestration in `_mutate.py`. Prefer a plan via `manage_context_definition` for build work |
 
-Runtime instance scripts (`scripts/context_service/instance/` — verify-live, pilot
+Runtime instance scripts (`scripts/context_service/instance/` — verify-live, gate
 caveats; `context_session.py` sequences the lifecycle from one Python process, but
-a runtime `contextId` is request-scoped so chaining create→query→persist across its
-steps still needs `--context-scope SESSION` (pilot) or a reused `--context-id`, and
-on a GA org `query`/`persist` need `ContextServicePilot` (else use Apex, rule 10).
+a runtime `contextId` is request-scoped; its steps are separate calls, so it selects SESSION
+scope when a later step is requested (the standalone scripts need `--context-scope SESSION` or a reused `--context-id`), and
+SESSION scope may be gated on some orgs; where it is gated, use Apex (rule 10).
 Shared logic in `_runtime.py` / `_resolve.py` / `_runtime_cli.py`):
 
 | Script | Org? | Purpose |
 |--------|------|---------|
 | `build_hydration_data.py` | Read-only | Build the nested `data` hydration payload (node-name keys + `businessObjectType` = **mapped SObject** name). Default: fillable **skeleton** (child arrays + typed placeholders); `--mapping-name` picks the mapping, `--node` restricts to a subtree. `--from-record <id> [--node NAME]`: ready-to-run **id-only** payload (parent + children hydrate server-side). Feed to create/session |
-| `context_session.py` | **Mutates** | Single-process runtime driver — create (or `--context-id` reuse) → `--update-attr` → `--write-tag` → `--query` → `--persist` → auto-delete (unless `--keep`). Each step is still a separate REST call; on a GA org `--query`/`--persist` need `ContextServicePilot` and REQUEST-scoped ids do not survive, so Apex/Flow is the one-request GA path (rule 10). Honors the dry-run contract |
+| `context_session.py` | **Mutates** | Single-process runtime driver — create (or `--context-id` reuse) → `--update-attr` → `--write-tag` → `--query` → `--persist` → auto-delete (unless `--keep`). Each step is still a separate REST call, so it selects SESSION when a later step is requested (SESSION scope may be gated on some orgs); REQUEST-scoped ids do not survive, and Apex/Flow is the one-request GA path (rule 10). Honors the dry-run contract |
 | `create_context_instance.py` | **Mutates** | `POST /connect/contexts` — hydrate an instance from a mapping + records; output modes `default` / `--json` / `--id-only` |
-| `query_context_instance.py` | Read-only | `query-record` (flattens the tree with `depth`, decodes stringified compound values) or `--tags … [--leaner]` → `query-tags[-leaner]`. Pilot-gated on a GA org (`API_DISABLED_FOR_ORG`) |
+| `query_context_instance.py` | Read-only | `query-record` (flattens the tree with `depth`, decodes stringified compound values) or `--tags … [--leaner]` → `query-tags[-leaner]`. Gated on some orgs (`API_DISABLED_FOR_ORG`, [Measured: date not recorded, 262, org kind not recorded]) |
 | `persist_context_instance.py` | **Mutates** | `persist-records` — write attribute values back to a **target** mapping's SObjects; prints `referenceId`, emits the FK caveat |
 | `delete_context_instance.py` | **Mutates** | Evict one instance (`--context-id`) XOR `--clear-schema-cache --developer-name <name>` (runtime cache — NOT the definition; that is `delete_context.py`) |
 | `list_context_interfaces.py` | Read-only | List context definition interfaces (or `--interface NAME` for one) |
@@ -275,7 +282,7 @@ python scripts/context_service/definition/list_contexts.py --target-org rlm-base
 python scripts/context_service/definition/describe_context.py --target-org rlm-base__beta \
   --developer-name RLM_SalesTransactionContext
 
-# Runtime round trip (verify-live; GA orgs need ContextServicePilot for query/persist — see rule 10):
+# Runtime round trip (verify-live; SESSION scope may be gated on some orgs — see rule 10):
 # build the data payload, then hydrate → query → persist
 # id-only payload for a real record — ready to hydrate as-is (parent + children, server-side)
 python scripts/context_service/instance/build_hydration_data.py --target-org rlm-base__beta \
@@ -294,7 +301,7 @@ python scripts/context_service/instance/context_session.py --target-org rlm-base
 ## Validation Checks
 
 - **Offline, always:** `python scripts/context_service/definition/validate_context_plan.py` — must
-  report 0 errors on the 6 active plans before you apply any of them.
+  report 0 errors on the 7 active plans before you apply any of them.
 - **Before mutating an org:** `manage_context_definition -o validate_only true`
   (or `-o dry_run true`), then run with `-o verify true`.
 - **After applying:** `describe_context.py --target-org <alias>

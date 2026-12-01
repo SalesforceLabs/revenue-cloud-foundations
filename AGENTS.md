@@ -25,16 +25,18 @@
 ## Project Overview
 
 **Revenue Cloud Base Foundations** automates creation and configuration of
-Salesforce environments for Revenue Lifecycle Management (RLM). **`main` is now the
-Release 264 (Winter '27, API v68.0) line**, promoted from the `264` branch (the two
-are in sync). The `262` branch carries any remaining Release 262 (Summer '26, v67.0)
-patches through 262 GA; `release/262` and `release/260` are frozen references.
+Salesforce environments for Revenue Lifecycle Management (RLM).
 
-264 is pre-GA — no release notes or v68.0 Metadata Coverage Report yet — so **a
-live 264 org is ground truth, not documentation**. The dev hub is on API 68.0, so
-every scratch org it creates is a 264 org, and `main` (the 264 line) builds against
-it. Distinguish a *fresh* 264 org from a 262 org *upgraded* to 264: an upgrade
-grandfathers settings and schema, so it is not evidence about fresh builds.
+**Branches are named by role, never by release number.** `main` is the current line
+and the base for every PR except next-release work (`preview/<n>`) and patches to an
+earlier line (`release/<n>`). Which release each one carries is recorded in
+[README → Branch Information](README.md#branch-information), and the active release and API
+version in `.claude/skill-manifest.yml` (`salesforce_release_active`, `api_version_active`). Don't restate them in other instructions.
+
+While a release is pre-GA its Help docs can still change, so **a live org of that
+release is ground truth, not documentation**. Scratch orgs take the dev hub's
+release. Distinguish a *fresh* org from one *upgraded* from the prior release: an
+upgrade grandfathers settings and schema, so it is not evidence about fresh builds.
 
 Key technology stack:
 - **CumulusCI (CCI)** — orchestration engine for tasks and flows
@@ -51,13 +53,11 @@ Key technology stack:
 `cumulusci.yml` defines tasks/flows/flags; `tasks/` implements Python CCI tasks.
 `force-app/` holds core metadata (step 5); `unpackaged/pre/` precedes it and
 `unpackaged/post_*/` holds feature bundles. `templates/` is the UX source
-(step 29); `unpackaged/post_ux/` is generated output.
+(step 30); `unpackaged/post_ux/` is generated output.
 
-Data lives under `datasets/`; utility scripts under `scripts/`; offline tests
-under `tests/`; Robot suites under `robot/rlm-base/`. `datasets/bre/` and
-`datasets/dx/` are runtime extraction output, not tracked source. See the
-[repository map](docs/references/repository-layout.md), [org definitions](orgs/README.md),
-[TFID guide](orgs/tfid/README.md), and **Script Reference** below for detail.
+Paths: `datasets/`, `scripts/`, `tests/`, `robot/rlm-base/`. `datasets/bre/` and
+`datasets/dx/` are untracked runtime output. See the [repository map](docs/references/repository-layout.md),
+[org definitions](orgs/README.md), [TFID guide](orgs/tfid/README.md), and **Script Reference**.
 
 ## DO NOT — Safety Guards
 
@@ -74,12 +74,11 @@ under `tests/`; Robot suites under `robot/rlm-base/`. `datasets/bre/` and
    — they cannot deploy via Metadata API
 7. **DO NOT** commit real emails in `rlm.network-meta.xml` — use the
    placeholder; patch/revert tasks handle deploy-time substitution
-8. **DO NOT** commit or push directly to `main` **or to the active release
-   branch** (`264`; likewise `release/*`) — all changes go through a feature
-   branch and a pull request, which is how the 262 line was built. This applies
-   to docs and agent-instruction files, not just code. Never force-push any of
-   them without explicit user approval: PRs are routinely stacked on the active
-   release branch, so rewriting it invalidates every one of them.
+8. **DO NOT** commit or push directly to `main`, a `preview/*` or a `release/*`
+   branch — all changes go through a feature branch and a pull request. This
+   applies to docs and agent-instruction files, not just code. Never force-push
+   any of them without explicit user approval: PRs are routinely stacked on them,
+   so rewriting one invalidates every one of them.
 9. **DO NOT** present a behavioral Robot Framework change as verified —
    or merge one — on the strength of `robot --dryrun`. Dryrun validates only
    syntax and keyword resolution; it never launches a browser or runs the
@@ -118,27 +117,17 @@ changes from v4.
 - Use `;` delimiters: `Field1;Field2` (NOT `$$Field1$Field2`)
 - `$$` columns in CSVs are valid for Upsert target-record matching
 
-### v5 Bugs — one live on the 5.6.4 floor, four fixed upstream
+### v5 Bugs — only Bug 4 is live on the 5.6.4 floor
 
-Because **v5.6.4 is the enforced floor** (see the tech-stack note above), the
-historical Upsert-matching bugs are fixed upstream and **only Bug 4 is still
-live**. On a 5.6.4+ plugin, **do not** introduce `operation: Insert` +
-`deleteOldData: true` citing Bugs 1/2/3/5 — Upsert works. Existing plans that
-still carry that pattern are pre-5.6.4 workarounds; migrating them back to Upsert
-is the separate, gated `sfdmu-v5-optimization` initiative (needs live
-verification + explicit per-operation approval — do not flip operations ad hoc;
-see the CRITICAL rule below).
+On 5.6.4+, Upsert works: **do not** introduce `operation: Insert` + `deleteOldData: true`
+citing the fixed Bugs 1/2/3/5. Plans still carrying that pattern migrate only through the
+gated `sfdmu-v5-optimization` initiative (live verification + per-operation approval).
 
-**Bug 4 — `$$` composite notation fails for lookup reference columns (STILL PRESENT, incl. 5.8.0)**
-When a CSV uses `$$` composite notation for a **lookup reference** — self-referential
-(e.g. `ParentGroup.$$Code$ParentProduct.StockKeepingUnit`) *or cross-object* — SFDMU
-cannot decompose the composite value to resolve the referenced record. (The primary
-`$$` externalId-matching column is unaffected.)
-**Fix:** Use simple single-field references for lookup columns
-(e.g. `ParentGroup.Code`). Non-destructive — no `deleteOldData`.
-
-Historical Bugs 1/2/3/5 and their fixed versions are documented in
-`.cursor/skills/sfdmu-data-plans/SKILL.md` → **v5 Bugs**.
+**Bug 4 (still present, 5.8.0):** a `$$` lookup column (e.g. `Pricebook2.$$Name$IsStandard`)
+resolves only when its parts are exactly the parent's `externalId` in the same pass;
+self-references and differently keyed parents fail. **Fix:** a single-field reference
+(`ParentGroup.Code`), or key the parent on those parts. `scripts/ai/check_sfdmu_layering.py`
+flags it. History and fixed versions: `.cursor/skills/sfdmu-data-plans/SKILL.md` → **v5 Bugs**.
 
 ### CRITICAL — Insert + deleteOldData requires explicit approval
 
@@ -161,15 +150,15 @@ in the array; deletions run child → parent.
 
 ```bash
 cci task run insert_quantumbit_pricing_data --org beta
-cci task run delete_quantumbit_pricing_data --org beta
+cci task run delete_quantumbit_pricing_data --org beta     # manual full teardown; prepare_pricing_data reloads in place
 cci task run extract_qb_pricing_data --org beta
 cci task run test_qb_pricing_idempotency --org beta
 cci flow run prepare_rlm_org --org beta
-cci task run assemble_and_deploy_ux                                 # deploys to your DEFAULT cci org (no --org flag — set the default org to target one)
+cci task run assemble_and_deploy_ux --org beta
 cci task run assemble_and_deploy_ux -o deploy false                 # dry-run: local assembly only, no org needed
-cci flow run capture_ux_drift --org dev-sb0                          # retrieve + diff
-cci flow run apply_ux_drift --org dev-sb0                            # writeback + reassemble + verify
-cci task run writeback_ux_templates --org dev-sb0                    # dry-run writeback
+python scripts/ux/ux_tool.py capture-drift --target-org <sf_alias>   # retrieve + diff
+python scripts/ux/ux_tool.py apply-drift                            # writeback + verify + reassemble
+python scripts/ux/ux_tool.py writeback                              # dry-run writeback
 cci task run validate_setup                                          # no org needed
 cci task run check_decision_table_freshness --org beta               # readiness: is any lookup stale? (-o param1 strict to fail the build)
 python scripts/validate_sfdmu_v5_datasets.py
@@ -180,7 +169,8 @@ python scripts/ai/generate_cci_reference.py                         # after cumu
 
 ## Pre-merge checklists for AI agents
 
-Before opening or updating a PR, **run `python scripts/ai/pr_gate.py --base origin/264` first**.
+Before opening or updating a PR, **run `python scripts/ai/pr_gate.py --base origin/<base>` first**
+(`<base>`: `main`, or the `preview/*`/`release/*` branch it targets).
 Every selected check gates; missing dependencies fail rather
 than skip. Inspect every result, including skips. Run locally even though CI
 runs the same gate. Detailed procedures, generator behavior and enforcement
@@ -188,7 +178,7 @@ history: [.cursor/skills/audit-review/merge-and-review-procedures.md](.cursor/sk
 
 ### Required CI check
 
-`Mechanical checks` from the GitHub Actions app is required on `main`, `264`
+`Mechanical checks` from the GitHub Actions app is required on `main`, `preview/*`
 and `release/*`. Running or missing checks block landing. Do not path-filter
 away the workflow, rename the published job, or introduce another job with
 that same name. Skip directives in commit messages leave the required check
@@ -232,8 +222,8 @@ indexes in the same change as their source.
    Rebuild a `FOREIGN` branch from the base; do not revert on top of it.
    A `STACKED` branch must not merge before its parent. Pass `--pr` for both
    signals; see `.cursor/skills/audit-review/SKILL.md` → **Step −1**.
-2. Before push, inspect the diff/stat against the intended base (`origin/264`
-   for this line). Watch `orgs/`, `datasets/`, `unpackaged/post_ux/` and scratch
+2. Before push, inspect the diff/stat against the PR's base (`origin/main` unless
+   the PR targets a `preview/*` or `release/*` branch). Watch `orgs/`, `datasets/`, `unpackaged/post_ux/` and scratch
    data for unrelated changes inherited from another branch.
 3. Changes under `unpackaged/post_ux/` must come from `assemble_and_deploy_ux`
    or the UX drift flows, never manual XML edits; see
@@ -273,99 +263,64 @@ review round with zero unresolved threads.**
    evidence-backed refutation. React 👍 to valid findings, then resolve threads
    once addressed. False positives still need replies and resolution.
 5. Verify zero unresolved threads across **all pages**, not just the first 100.
+   Only then request the next review.
 
-Use `python scripts/ai/pr_review.py`: `status <pr>` lists paginated threads;
-`handle <pr> --comment <id> --body "…"` replies, reacts and resolves;
-`verify <pr>` fails if any remain. Use `--no-react` when refuting a false
-positive and `--repo owner/name` to override the current repo. The
-`/pr-review <pr>` Claude command drives the same workflow. Verification and
-class sweeps remain the agent's job. Manual REST/GraphQL commands and pagination:
+Use `python scripts/ai/pr_review.py` (`status` / `handle` / `verify`) or the `/pr-review <pr>`
+command; options, manual REST/GraphQL and pagination are in the
 [review procedures](.cursor/skills/audit-review/merge-and-review-procedures.md#responding-to-automated-pr-reviews).
+Verification and class sweeps remain the agent's job.
 
 ---
 
 ## AI Agent Skill Index
 
-Skills are detailed guides for specific tasks. They live in
-`.cursor/skills/` but are **plain markdown** — readable by any agent,
-not Cursor-specific. Read the skill file when you need guidance on
-that topic.
+Skills are plain-markdown guides, one `SKILL.md` per directory under `.cursor/skills/`, readable by any agent.
+**Pick one by task in the router, [`.cursor/skills/README.md`](.cursor/skills/README.md)**
+("I need to…" → skill), or by its `description`; read it before using its tools. Every
+top-level skill, by area:
 
-| I need to... | Skill File (relative to repo root) |
-|-------------|-------------------------------------|
-| Set up / replicate / update the local dev toolchain | `docs/guides/dev-environment-setup.md` |
-| Run the containerized toolchain (Docker image + `rlm` wrapper + devcontainer) | `docker/README.md` |
-| Add new features, code placement | `.cursor/skills/repo-integration/SKILL.md` |
-| Work with CCI tasks, flows, CLI | `.cursor/skills/cci-orchestration/SKILL.md` |
-| Wire pricing recipes/procedures/plans | `.cursor/skills/pricing-wiring/SKILL.md` |
-| Author/CRUD Expression Sets (pricing procedures, etc.) via Connect/Metadata API; build step overlays | `.cursor/skills/expression-sets/SKILL.md` |
-| Edit/ship/debug **Constraint models** (CML) — configurator bundle rules, `.ffxblob`, why a model change does not take effect | `.cursor/skills/constraint-models/SKILL.md` |
-| Read/extend/apply/deploy/upgrade Context Definitions (Context Service); inspect/validate context plans | `.cursor/skills/context-service/SKILL.md` |
-| Inspect/author/manage, refresh, diagnose, or verify **decision tables**; wire automatic refresh at the right moment | `.cursor/skills/decision-tables/SKILL.md` |
-| Find, claim, or close a durable **todo** across workstations and agents (`/rlm-todos`) | `.cursor/skills/todo-tracker/SKILL.md` |
-| Run build harness workflows | `.cursor/skills/build-harness/SKILL.md` |
-| Build a PDE (or other org type) via runtime-only feature-flag overrides | `.cursor/skills/pde-org-build/SKILL.md` |
-| Write a Python CCI task class | `.cursor/skills/cci-orchestration/custom-task-authoring.md` |
-| Create/modify SFDMU data plans | `.cursor/skills/sfdmu-data-plans/SKILL.md` |
-| Maintain the In-App Learning framework (`inapp` integration) | `.cursor/skills/inapp-framework/SKILL.md` |
-| Understand RLM objects/relationships | `.cursor/skills/revenue-cloud-data-model/SKILL.md` |
-| Build/rate/verify metered consumption demos (usage, commitments, drawdown) | `.cursor/skills/usage-consumption/SKILL.md` |
-| Create renewal-ready assets across the 4 expiry windows + layer lifecycle event history (Renewal/Upsell/Downsell) | `.cursor/skills/renewal-asset-creation/SKILL.md` |
-| Prep a clone as a DF Hands-On workshop org (capture/replay seeded quotes+config, verify before templating) | `.cursor/skills/df-workshop-setup/SKILL.md` |
-| Validate / refresh / certify the ERD against orgs and Core source | `.cursor/skills/schema-validation/SKILL.md` |
-| Consume PMOS content from Foundations (or vice versa) via cross-repo skill manifest | `.cursor/skills/pmos-integration/SKILL.md` |
-| Use Revenue Cloud REST APIs | `.cursor/skills/rlm-business-apis/SKILL.md` |
-| Build/verify a multi-year group **ramp** quote (place→EditGroup→clone) + per-segment/compound uplift | `.cursor/skills/ramped-quotes/SKILL.md` |
-| Generate, inspect, continue, or verify transaction demo data | `.cursor/skills/txn-data-harness/SKILL.md` |
-| Write Robot Framework tests | `.cursor/skills/robot-testing/SKILL.md` |
-| Capture/apply UX drift from org | `.cursor/skills/repo-integration/ux-assembly-retrieve.md` |
-| Review docs before merge | `.cursor/skills/doc-consistency/SKILL.md` |
-| Create, update, register, or test AI-agent skills | `.cursor/skills/skill-authoring/SKILL.md` |
-| Debug a build/deploy failure | `.cursor/skills/troubleshooting/SKILL.md` |
-| Harden Apex CRUD/FLS (USER_MODE) + make a permission set self-sufficient | `.cursor/skills/apex-security-hardening/SKILL.md` |
-| Process Codex/Copilot PR reviews or run the pre-merge audit (completeness sweeps) | `.cursor/skills/audit-review/SKILL.md` |
-| Author/update enablement exercises per release | `.cursor/skills/release-enablement/SKILL.md` |
-| Generate the QuantumBit demo-script canvas (per-release SE/partner artifact) | `.cursor/skills/qb-demo-script/SKILL.md` |
-| Ground product claims against Salesforce Help (Trailhead, internal docs, SME review) | `.cursor/skills/revenue-cloud-docs/SKILL.md` |
-| Author/debug OmniDataTransform (ODT) data mappers | `.cursor/skills/odt-authoring/SKILL.md` |
-| Create/modify .docx document templates + DocumentTemplate lifecycle | `.cursor/skills/document-generation/SKILL.md` |
+- **Knowledge and APIs:** `revenue-cloud-data-model`, `rlm-business-apis`, `revenue-cloud-docs`, `salesforce-contracts`
+- **Configuration and pricing:** `product-catalog-modeling`, `constraint-models`, `pricing-setup`, `pricing-procedures`, `pricing-wiring`, `promotions`, `expression-sets`, `decision-tables`, `context-service`
+- **Transactions, usage and documents:** `advanced-approvals`, `transaction-line-editor`,
+  `quote-negotiation-rounds`, `ramped-quotes`, `asset-lifecycle-changes`, `billing-setup`,
+  `billing-operations`, `collections`, `renewal-asset-creation`, `usage-consumption`, `rate-management`,
+  `txn-data-harness`, `dro-plans`, `document-generation`, `odt-authoring`
+- **Builds, data and environment:** `cci-orchestration` (Python tasks: `cci-orchestration/custom-task-authoring.md`), `sfdmu-data-plans`, `overlay-pack`, `repo-integration` (UX drift: `repo-integration/ux-assembly-retrieve.md`), `build-harness`, `pde-org-build`, `toolchain` (containerized: `docker/README.md`), `mcp-integration`, `schema-validation`, `robot-testing`, `troubleshooting`, `apex-security-hardening`, `apex-authoring`, `lwc-authoring`, `headless-org-operations`
+- **Demos and enablement:** `implementation-planning`, `qb-demo-script`, `release-enablement`, `df-workshop-setup`
+- **Repository maintenance:** `audit-review`, `doc-consistency`, `skill-authoring`
+- **Maintainer integrations:** `todo-tracker`, `pmos-integration`
 
-Every top-level skill has a **Quick Rules** section, and most have **DO NOT**;
-new and migrated skills should also include **Entry Conditions**, **Examples**,
-and **Validation Checks** sections. Existing skills are being migrated to this
-structure incrementally, so not all of them carry the full set yet. Read
-`.cursor/skills/skill-authoring/SKILL.md` before creating, splitting,
-registering, or testing skills.
-
-### Skill Sub-Files (Progressive Disclosure)
-
-Most skills split detail into sub-files to keep their entry point small. Every
-skill lists and describes its own sub-files, so open the parent `SKILL.md` from
-the table above and read its sub-file section — there is deliberately no
-second-level index here. When you add a sub-file, register it in its parent
-`SKILL.md`.
+Each skill has **Quick Rules**; new ones also need **DO NOT**, **Entry Conditions**,
+**Examples** and **Validation Checks**, and register in this list and the router (plus
+the manifest when cross-repo discovery applies; see `skill-authoring`). Sub-files are listed only in their parent `SKILL.md`.
 
 ### Script Reference
 
-Helper scripts are documented in the skill that owns them, with the full option
-reference and worked examples. Read that skill rather than guessing flags:
+Helper scripts are documented, with options and examples, in the skill that owns them.
+Read it rather than guessing flags:
 
 | Scripts | Owning skill |
 |---------|--------------|
-| `scripts/docgen/*` — ODT authoring, validation, diffing; DocumentTemplate lifecycle; generation | `document-generation/SKILL.md` (install `scripts/docgen/requirements.txt` first) |
-| `scripts/erd/*` — ERD validation against orgs, cross-release schema diff, orphan cleanup, HTML build | `schema-validation/SKILL.md` |
-| `scripts/context_service/*` — Context Definition inspect/validate/apply, plus the runtime context-instance lifecycle | `context-service/SKILL.md` |
-| `scripts/expression_sets/*` — Expression Set inspect/trace/diff/export and guarded mutators | `expression-sets/SKILL.md` |
-| `scripts/cml/*` — constraint model export/import/validate | `constraint-models/SKILL.md` |
-| `scripts/renewal_assets/*` — renewal-asset expiry-bucket spread (`build_renewal_buckets.py`, reuses `build_quote_to_asset.py`) + lifecycle event-history augment/reset Apex | `renewal-asset-creation/SKILL.md` |
-| `scripts/df_workshop/*` — capture (`extract_workshop_quotes.py`) and replay (`insert_workshop_quotes.py`) DF workshop org drift | `df-workshop-setup/SKILL.md` |
-| `scripts/ai/query_erd.py` — query the RLM data model offline | `revenue-cloud-data-model/SKILL.md` |
-| `scripts/ai/check_help_corpus_text_artifacts.py` — non-gating spot-check for glued-link text artifacts in the Help snapshot | `revenue-cloud-docs/SKILL.md` |
-| `scripts/ai/skill_manifest.py` — cross-repo skill manifest resolver | `pmos-integration/SKILL.md` |
-| `scripts/ai/pr_review.py` — automated-PR-review helper | **Responding to Automated PR Reviews**, above |
-| `scripts/ai/check_branch_scope.py` — fail a branch carrying commits it does not own (already upstream, or another open PR's) | `audit-review/SKILL.md` → **Step −1** |
-| `scripts/ai/pr_gate.py` — run the mechanical checks a change needs and report the status of every one (incl. skipped) | **Pre-merge checklists**, above |
-| `scripts/ai/generate_cci_reference.py`, `scripts/ai/check_plan_readme_consistency.py`, `scripts/ai/generate_plan_readme.py`, `scripts/validate_sfdmu_v5_datasets.py` | **Pre-merge checklists**, above |
+| `scripts/docgen/*` (install its `requirements.txt` first) | `document-generation` |
+| `scripts/erd/*` | `schema-validation` |
+| `scripts/context_service/*` | `context-service` |
+| `scripts/expression_sets/*` | `expression-sets` |
+| `tasks/rlm_cml.py`, `scripts/constraint_models/*` | `constraint-models` |
+| `scripts/ux/*` | `repo-integration` |
+| `scripts/renewal_assets/*` | `renewal-asset-creation` |
+| `scripts/decision_tables/*` | `decision-tables` |
+| `scripts/mcp/*` | `mcp-integration` |
+| `scripts/txn_data_harness/*` | `txn-data-harness` |
+| `scripts/recycle_bin/*` | `cci-orchestration` → `custom-task-authoring.md` |
+| `scripts/run_as_probe.py` | `apex-security-hardening` |
+| `.cursor/skills/implementation-planning/scripts/*` | `implementation-planning` |
+| `scripts/df_workshop/*` | `df-workshop-setup` |
+| `scripts/ai/query_erd.py` | `revenue-cloud-data-model` |
+| `scripts/doc_snapshot/*` | `revenue-cloud-docs` |
+| `scripts/ai/skill_manifest.py` | `pmos-integration` |
+| `scripts/ai/check_branch_scope.py` | `audit-review` → **Step −1** |
+| `scripts/ai/pr_review.py` | **Responding to Automated PR Reviews**, above |
+| `scripts/ai/pr_gate.py`, `generate_cci_reference.py`, `check_plan_readme_consistency.py`, `generate_plan_readme.py`; `scripts/validate_sfdmu_v5_datasets.py` | **Pre-merge checklists**, above |
 
 Two Context Service rules are worth obeying without a second read (rationale in
 the skill): **modifying or deleting** an existing node, attribute, or tag on an
@@ -375,8 +330,8 @@ an opaque handle that does not survive separate CLI calls, so chaining
 create → query → persist needs Apex or a single Flow. Persist is **async**:
 confirm via `AsyncOperationTracker`, not the returned `referenceId`.
 
-Cursor's file-pattern rules (`.cursor/rules/*.mdc`) and the equivalent skill for
-each are tabulated in `.cursor/skills/README.md`.
+Every agent obeys `.cursor/rules/analysis-artifacts.mdc`; the rule-to-skill table
+is in `.cursor/skills/README.md`.
 
 ## Documentation Conventions
 
@@ -393,6 +348,5 @@ Placement:
 | `docs/enablement/` | Hands-on exercises: `master/` (living source), `{version}/` (release extracts), `_template/` |
 | `docs/erds/` | ERD diagrams (Mermaid source + HTML viewer) |
 | `docs/salesforce/{version}/` | Per-release feature indexes and Help portal snapshots |
-| `docs/integration/` | Integration-related documentation |
 
 ---

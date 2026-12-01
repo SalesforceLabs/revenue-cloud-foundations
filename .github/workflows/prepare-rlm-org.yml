@@ -19,9 +19,8 @@ on:
   pull_request:
     types: [labeled]
 
-permissions:
-  contents: read
-  pull-requests: write
+# No default token permissions; the job grants only what it uses.
+permissions: {}
 
 # Serialize runs that target the same scratch-org alias: per-PR for
 # label-triggered runs, per-ref for workflow_dispatch. Prevents two jobs from
@@ -46,6 +45,9 @@ jobs:
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions:
+      contents: read
+      pull-requests: write   # removes the ci:prepare-org trigger label (gh pr edit)
     env:
       # Dispatch uses the provided inputs; label-triggered PR runs derive a
       # per-PR alias and default to the `dev` scratch config.
@@ -68,26 +70,29 @@ jobs:
           gh pr edit "$PR_NUMBER" --repo "$REPO" --remove-label "ci:prepare-org" || true
 
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
 
-      - name: Set up Node.js 24.16.0
-        uses: actions/setup-node@v5
+      - name: Set up Node.js 24.22.1
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
-          # Pinned to an exact 24.x minor. node-version "24" floats to "latest 24.x",
-          # which moved 24.16.0 → 24.17.0; on 24.17.0 the npm-installed sf CLI exits 13
-          # on `sf org login` ("Detected unsettled top-level await" in the CLI entrypoint).
-          # 24.16.0 is the last-known-good — Prepare RLM Org succeeded on it 2026-06-11
-          # (run 27314890121). Re-float to "24" once a newer 24.x or sf CLI release restores
-          # compatibility (tracked alongside check-cci-token-fix.yml).
-          node-version: "24.16.0"
+          # Pinned to an exact 24.x patch, not "24", so a Node patch regression cannot
+          # reach CI unannounced. That happened once: 24.17.0 made the npm-installed sf
+          # CLI exit 13 on `sf org login` (forcedotcom/cli#3586), so CI held 24.16.0 from
+          # 2026-06 to 2026-10-22. The bug was fixed in Node 24.18.0 and in sf 2.142.1
+          # (jsforce moved to native fetch). Moved to 24.22.1 (security release,
+          # 2026-10-20) after Prepare RLM Org passed end to end on it 2026-10-22 (run
+          # 39790256575). Move it again by the same test: change the version and apply
+          # (or re-apply) the `ci:prepare-org` label. Whatever it moves to stays on the
+          # major line pinned in .nvmrc (tests/test_node_line.py checks they agree).
+          node-version: "24.22.1"
 
       - name: Cache npm download cache
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.npm
           key: npm-cache-${{ runner.os }}-node24
@@ -107,8 +112,8 @@ jobs:
       - name: Install CumulusCI and dependencies
         run: |
           python -m venv .venv
-          .venv/bin/pip install --upgrade pip "setuptools>=75.4,<77"
-          .venv/bin/pip install "cumulusci==4.8.1"
+          .venv/bin/pip install --upgrade pip "setuptools>=75.4"
+          .venv/bin/pip install "cumulusci==4.10.1"
           .venv/bin/pip install -r robot/requirements.txt
           echo "$(pwd)/.venv/bin" >> $GITHUB_PATH
           .venv/bin/cci version
@@ -126,33 +131,29 @@ jobs:
           cci task run validate_setup
 
       - name: Authenticate Dev Hub
-        run: |
-          echo "${{ secrets.SFDX_AUTH_URL }}" > /tmp/sfdx-auth-url.txt
-          sf org login sfdx-url --sfdx-url-file /tmp/sfdx-auth-url.txt --set-default-dev-hub --alias devhub
-          rm /tmp/sfdx-auth-url.txt
-
-      # SF_TEMP_SHOW_SECRETS is scoped to ONLY the steps where CumulusCI reads a
-      # scratch-org access token via `sf org display --json`. The May 2026 CLI
-      # change (forcedotcom/cli#3560) redacts tokens, so CCI reads "[REDACTED]"
-      # and fails with INVALID_AUTH_HEADER on scratch creation / org info / the
-      # flow's REST calls. Temporary shim (Salesforce removes it in Summer '26
-      # once CCI uses `sf org auth show-access-token`); kept OFF the checkout /
-      # build / setup steps so a token can't leak from unrelated JSON. Mirrors `.envrc`.
-      - name: Create scratch org
+        # The secret reaches the script through env, not interpolation (which would write it
+        # into the generated script file), and its file is owner-only and removed on any exit.
         env:
-          SF_TEMP_SHOW_SECRETS: "true"
+          SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL }}
+        run: |
+          umask 077
+          auth_file="$(mktemp)"
+          trap 'rm -f "$auth_file"' EXIT
+          printf '%s\n' "$SFDX_AUTH_URL" > "$auth_file"
+          sf org login sfdx-url --sfdx-url-file "$auth_file" --set-default-dev-hub --alias devhub
+
+      # CumulusCI 4.10.1 reads the scratch-org token with `sf org auth
+      # show-access-token` when `sf org display` redacts it, so no step needs
+      # SF_TEMP_SHOW_SECRETS (see docs/guides/cci-sf-cli-token-workaround.md).
+      - name: Create scratch org
         run: |
           cci org scratch "$SCRATCH_CONFIG" "$ORG_ALIAS" --default
 
       - name: Run prepare_rlm_org
-        env:
-          SF_TEMP_SHOW_SECRETS: "true"  # CCI reads the scratch token for REST throughout the flow
         run: |
           cci flow run prepare_rlm_org --org "$ORG_ALIAS"
 
       - name: Delete scratch org
         if: always()
-        env:
-          SF_TEMP_SHOW_SECRETS: "true"  # CCI reads org info to delete the scratch
         run: |
           cci org scratch_delete "$ORG_ALIAS" || true

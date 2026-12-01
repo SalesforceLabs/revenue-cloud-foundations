@@ -1,7 +1,7 @@
 ---
 mode: master
 area: "Salesforce Pricing"
-file_version: 0.1
+document_version: 0.1
 status: draft
 last_updated: 2026-05-06
 authors:
@@ -12,7 +12,7 @@ prerequisites:
   - "`cci flow run prepare_rlm_org` completed against the target org"
   - "QuantumBit catalog + pricing data loaded (`qb=true`, `prepare_pricing_data` flow run)"
   - "QuantumBitBundle CML constraint model active (default in QB orgs)"
-  - "Standard Price Book + 3 Price Adjustment Schedules active"
+  - "Standard Price Book; Attribute and Bundle Price Adjustment Schedules active (the volume schedule, Standard Price Adjustment Tier, stays Inactive by design)"
 sources:
   - "docs/enablement/master/qb-scenario-reference.md — canonical QB scenario reference"
   - ".cursor/skills/release-enablement/authoring-patterns.md — Patterns 9 (Scenario Threading) + 10 (Version-Aware Section Metadata)"
@@ -73,7 +73,7 @@ For the full scenario context — customer accounts (Infinitech, Global Media), 
 | Volume Adjustment | `QB-MSG-STRT` (Additional Messages) — tiered: 5–10 → 10% · 11–15 → 15% · 16+ → 25% |
 | Bundle-Based Adjustment | `QB-API` inside `QB-COMPLETE` — automatic 5% Percentage |
 | Attribute-Based Adjustment | `QB-API` with `ATTR-QB-API` attribute → Override prices: Flex $10K · Pre-Prod $12K · Prod $15K · Gov $8.5K |
-| Constraint validation | `QuantumBitComplete` CML enforces required usage product, valid software combinations |
+| Constraint validation | `QuantumBitBundle` CML enforces required usage product, valid software combinations |
 | Nested-bundle pricing (260) | `QB-QRack-750` Computing → Cooling, Storage → Hard Drives, PCIe → GPUs/I/O/Networking |
 | Customer | Infinitech (San Francisco, US LE) — sourced from `scratch_data` |
 
@@ -111,7 +111,7 @@ The engine is **procedure-driven**: instead of a single "calculate price" rule, 
 
 A **Price Book** (`Pricebook2`) is a catalog of prices. Each price book has many **Price Book Entries** (`PricebookEntry`), one per Product × Selling Model × Currency combination.
 
-QB orgs ship with the **Standard Price Book** (the default and only price book in QB) and **114 PricebookEntry records** spanning the QB catalog × applicable selling models. The catalog supports 9 selling models, so a single product like QB-API has multiple entries (one per Term-Defined frequency, one per Evergreen frequency, etc.).
+QB orgs ship with the **Standard Price Book** (the default and only price book in QB) and **114 PricebookEntry records** spanning the QB catalog × applicable selling models. The catalog supports 10 selling models, so a single product like QB-API has multiple entries (one per Term-Defined frequency, one per Evergreen frequency, etc.).
 
 **Walkthrough — Inspect Infinitech-relevant pricing entries:**
 
@@ -120,7 +120,7 @@ QB orgs ship with the **Standard Price Book** (the default and only price book i
 3. View the related **Price Book Entries** list. Filter for `QB-API` to see all the entries.
 4. You'll see entries for Term Annual, Term Monthly, Evergreen Annual, etc., each with a UnitPrice. The Term Annual entry is the one that matters for Infinitech's standard 3-year deal.
 
-**Cost Books** (`CostBook`) track internal costs and are linked to Price Books via the `CostBook2.CostBookId` field. QB doesn't load cost data by default — `CostBookEntry` is `excluded: true` in the data plan — but the schema is in place for customers who want to track internal margins.
+**Cost Books** (`CostBook`) track internal costs and are linked to Price Books via the `Pricebook2.CostBookId` field. The QuantumBit pricing plan loads a cost book and its `CostBookEntry` rows (`datasets/sfdmu/qb/en-US/qb-pricing/`), and the default pricing procedure turns them into line cost and margin (`.cursor/skills/pricing-setup/scenarios/cost-and-margin.md`).
 
 ---
 
@@ -152,7 +152,7 @@ A **Pricing Procedure** is an ordered sequence of **Pricing Elements**, each of 
 
 > **Version:** introduced foundational · available all · *Scenario step: Pricing Foundation 4*
 
-The QB org provisions **9 Selling Models** that define how pricing relates to time:
+The QB org provisions **10 Selling Models** that define how pricing relates to time:
 
 | Selling Model | Type | Effect on price |
 |---|---|---|
@@ -161,6 +161,7 @@ The QB org provisions **9 Selling Models** that define how pricing relates to ti
 | Term Monthly | TermDefined | Monthly price × term length |
 | Term Based - Quarterly | TermDefined | Per-quarter price |
 | Term Based - Semi-Annual | TermDefined | Per-half-year price |
+| Term Weekly | TermDefined | Per-week price (sold on QuantumBit Subscription as the weekly billing example) |
 | Evergreen Annual | Evergreen | Annual price, no defined end date |
 | Evergreen Monthly | Evergreen | Monthly price, no defined end date |
 | Evergreen - Quarterly | Evergreen | Quarterly price, no defined end date |
@@ -201,7 +202,7 @@ A **Volume Adjustment** uses a **Price Adjustment Schedule** of type `Volume` to
 4. Edit the line and increase quantity to **13**. Run pricing. Observe the discount steps up to 15%.
 5. Edit the line again to quantity **20**. Run pricing. Observe the discount steps up to 25%.
 
-**Where to inspect the schedule:** Setup → Pricing → **Price Adjustment Schedules** → Standard Price Adjustment Tier → Tiers tab.
+**Where to inspect the schedule:** Setup → Pricing → **Price Adjustment Schedules** → Standard Price Adjustment Tier → Tiers tab. The schedule shows **Inactive**, which is expected in these orgs: the build keeps it inactive so the tiers can be reloaded, and the tiers still apply. Don't activate it; while it's active, the platform blocks adding or removing tiers.
 
 **Critical concept:** Volume tiers apply to the *line's* quantity. If Infinitech buys 8 units of QB-MSG-STRT in one line and 8 in a separate line, neither qualifies for the 11–15 tier. Use **Cumulative Quantity** (added in 256, see Section 10) to roll up across lines.
 
@@ -516,7 +517,7 @@ For workshop attendees: the Preview lets you build the propagation rules iterati
 
 # Part 8: Promotions (Beta — 260)
 
-## Section 18: Promotions in Agentforce Revenue Management {#promotions}
+## Section 18: Promotions in Revenue Cloud {#promotions}
 
 > **Version:** introduced 260 (Spring '26) · available 260+ · tier: **Beta** · *Scenario step: Promotions 1* · ✨ **New in 260**
 

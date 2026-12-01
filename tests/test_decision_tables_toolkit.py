@@ -53,17 +53,11 @@ import scripts.decision_tables.upload_decision_table_data as upload_cli  # noqa:
 import scripts.decision_tables.dump_decision_table_data as dump_cli  # noqa: E402
 import scripts.decision_tables._lifecycle as _lifecycle  # noqa: E402
 
-_PASS = 0
-_FAIL = 0
 
+from _harness import Harness  # noqa: E402  (tests/ is on sys.path when run directly)
 
-def check(label, condition, detail=""):
-    global _PASS, _FAIL
-    if condition:
-        _PASS += 1
-    else:
-        _FAIL += 1
-        print(f"  FAIL: {label}" + (f"  ({detail})" if detail else ""))
+harness = Harness("decision tables toolkit")
+check = harness.check
 
 
 # --------------------------------------------------------------------------- #
@@ -82,7 +76,7 @@ def _sample_metadata(**over):
         "sourceObject": "CostBookEntry",
         # The platform always reports this key, and it is false on every table
         # this repo ships (and on all 45 in a built org) — so the realistic
-        # default here is false, which the refresh CLI refuses --incremental on.
+        # default here is false, as on every table this repo ships.
         "isIncrementalSyncEnabled": False,
     }
     meta.update(over)
@@ -167,6 +161,7 @@ class _FakeTransport:
         self.logger = lambda *a, **k: None
         self.tooling_queries = []
         self.soql_queries = []
+        self.metadata_gets = 0
         self.mutations = []  # (method, target, body) for EXECUTED mutating verbs
         self.csv_data_calls = []  # kwargs of each get_decision_table_data call
 
@@ -195,6 +190,7 @@ class _FakeTransport:
 
     def tooling_sobject(self, method, sobject, record_id=None, suffix=None, body=None, **kw):
         if method.upper() == "GET" and sobject == "DecisionTable":
+            self.metadata_gets += 1
             meta = dict(self.metadata if self.metadata is not None else _sample_metadata())
             meta.setdefault(
                 "decisionTableParameters", [_metadata_param(p) for p in self.params]
@@ -249,18 +245,20 @@ class _FakeTransport:
             return {}
         return {"id": "068xx0000000001AAA", "success": True}
 
-    def upload_decision_table_csv(self, record_id, file_id, *, dry_run=None):
-        path = f"connect/business-rules/decision-table/{record_id}/file"
+    def upload_decision_table_csv(self, record_id, file_id, version_number, *, dry_run=None):
+        path = (f"connect/business-rules/decision-table/{record_id}/file"
+                f"?versionNumber={version_number}")
         body = {"fileId": file_id}
         if self._skip_mutation("POST", path, body):
             return {}
         self.upload_submitted = True
         return {"message": "We are uploading and processing the CSV file."}
 
-    def get_decision_table_data(self, record_id, *, row_filter=None, limit=None):
+    def get_decision_table_data(self, record_id, *, row_filter=None, limit=None,
+                                version_number=None):
         # A read — always executes, even under dry_run.
-        self.csv_data_calls.append({"record_id": record_id,
-                                    "row_filter": row_filter, "limit": limit})
+        self.csv_data_calls.append({"record_id": record_id, "row_filter": row_filter,
+                                    "limit": limit, "version_number": version_number})
         if isinstance(self.csv_data, Exception):
             raise self.csv_data
         if self.csv_data is not None:
@@ -1154,6 +1152,21 @@ def test_dump_cli_filter_flag(tmp_dummy=None):
     check("dump --filter drops limit (guard)",
           t.csv_data_calls and t.csv_data_calls[-1]["limit"] is None, t.csv_data_calls)
     check("dump --filter note in json", "ignored" in out, out[:400])
+    rc, out = _run_cli_with_fake(
+        dump_cli, ["--target-org", "x", "--developer-name", "RLM_CsvUploadTable",
+                   "--version-number", "2", "--json"], t)
+    check("dump --version-number exits 0", rc == 0, out[:300])
+    check("dump --version-number threads version_number",
+          t.csv_data_calls and t.csv_data_calls[-1]["version_number"] == 2, t.csv_data_calls)
+    empty = _FakeTransport(
+        table=_table_row(SourceObject="CSV"),
+        metadata=_sample_metadata(dataSourceType="CsvUpload", sourceObject="CSV"),
+        csv_data={"rows": [], "totalRows": 0})
+    rc, out = _run_cli_with_fake(
+        dump_cli, ["--target-org", "x", "--developer-name", "RLM_CsvUploadTable",
+                   "--version-number", "2", "--json"], empty)
+    check("dump --version-number on an empty version names the version",
+          rc == 0 and "Version 2 has 0 rows" in out and "has 0 uploaded rows" not in out, out[:400])
 
 
 def _all_types_spec(**over):
@@ -1676,8 +1689,8 @@ def test_deactivate_cli_preview_vs_confirm():
 
 def test_refresh_cli_preview_vs_confirm():
     print("test_refresh_cli_preview_vs_confirm")
-    # --incremental needs a table whose isIncrementalSyncEnabled is true; the
-    # disabled case is gated and covered by test_refresh_cli_incremental_gate.
+    # isIncrementalSyncEnabled does not affect --incremental in 264; see
+    # test_refresh_cli_has_no_incremental_gate.
     fake_p = _FakeTransport(
         dry_run=True, metadata=_sample_metadata(isIncrementalSyncEnabled=True))
     rc, out = _run_cli_with_fake(
@@ -1735,13 +1748,11 @@ def test_refresh_cli_soft_success_when_status_absent():
         check(f"refresh {label} emits no JSON error", not payload.get("error"), payload)
 
 
-def test_refresh_cli_incremental_gate():
-    # An incremental request against isIncrementalSyncEnabled=false is ACCEPTED by
-    # the platform action and then syncs nothing (isSuccess=true / Status=Queued
-    # over stale data). Measured false on every table this repo ships, so the CLI
-    # refuses instead of queueing the no-op — the same rule
-    # RLM_DecisionTableManagerController.refreshTables applies in-org.
-    print("test_refresh_cli_incremental_gate")
+def test_refresh_cli_has_no_incremental_gate():
+    # ⚠ Issue #587. The CLI used to refuse --incremental on a table with
+    # isIncrementalSyncEnabled=false. Release 264 does not consult the flag (read from
+    # Core source), so there is no gate: the request is sent whatever the flag says.
+    print("test_refresh_cli_has_no_incremental_gate")
     base = ["--target-org", "x", "--developer-name", "RLM_CostBookEntries"]
 
     for label, meta_over in [("bool false", {"isIncrementalSyncEnabled": False}),
@@ -1749,33 +1760,40 @@ def test_refresh_cli_incremental_gate():
         fake = _FakeTransport(dry_run=False, metadata=_sample_metadata(**meta_over))
         rc, out = _run_cli_with_fake(
             refresh_cli, base + ["--incremental", "--confirm", "--json"], fake)
-        check(f"refresh refuses --incremental on {label}", rc == 1, (label, out[:300]))
-        check(f"refresh posts NOTHING when refused on {label}",
-              fake.mutations == [], fake.mutations)
-        payload = json.loads(out)
-        check(f"refresh names the flag in the {label} error",
-              "isIncrementalSyncEnabled" in (payload.get("error") or ""), payload)
+        check(f"refresh sends --incremental on {label} (264 ignores the flag)", rc == 0,
+              (label, out[:300]))
+        # The real regression guard: a reintroduced gate would have to read the
+        # table's Metadata, which is a Tooling GET of DecisionTable/{id}.
+        check(f"refresh does not read the table's Metadata on {label}",
+              fake.metadata_gets == 0, fake.metadata_gets)
+        check(f"refresh posts an incremental request on {label}",
+              any(m[0] == "POST" and m[1].endswith("refreshDecisionTable")
+                  and m[2]["inputs"][0].get("isDecisionTableIncremental") is True
+                  for m in fake.mutations), fake.mutations)
 
-    # The gate fires in PREVIEW too: a preview reporting a queued no-op would be
-    # exactly the misreport it guards against.
+    # Preview still mutates nothing.
     fake_p = _FakeTransport(dry_run=True)
     rc, out = _run_cli_with_fake(refresh_cli, base + ["--incremental", "--json"], fake_p)
-    check("refresh refuses --incremental in preview", rc == 1, out[:300])
+    check("refresh --incremental preview exits 0 and mutates nothing",
+          rc == 0 and fake_p.mutations == [], (out[:300], fake_p.mutations))
 
-    # A full refresh on the same table is untouched by the gate.
+    # A full request on the same table.
     fake_full = _FakeTransport(dry_run=False)
     rc, out = _run_cli_with_fake(refresh_cli, base + ["--confirm", "--json"], fake_full)
-    check("full refresh is not gated", rc == 0, out[:300])
-    check("full refresh still posts the action",
+    check("full refresh succeeds", rc == 0, out[:300])
+    check("full refresh posts a non-incremental request",
           any(m[0] == "POST" and m[1].endswith("refreshDecisionTable")
+              and m[2]["inputs"][0].get("isDecisionTableIncremental") is not True
               for m in fake_full.mutations), fake_full.mutations)
+    check("full refresh reports mode=full for JSON consumers",
+          json.loads(out).get("mode") == "full", out[:300])
 
     # isIncrementalSyncEnabled=true → the incremental refresh goes through.
     fake_ok = _FakeTransport(dry_run=False,
                              metadata=_sample_metadata(isIncrementalSyncEnabled=True))
     rc, out = _run_cli_with_fake(
         refresh_cli, base + ["--incremental", "--confirm", "--json"], fake_ok)
-    check("refresh allows --incremental when enabled", rc == 0, out[:300])
+    check("refresh sends --incremental when the flag is true", rc == 0, out[:300])
     check("enabled incremental posts the action",
           any(m[0] == "POST" and m[1].endswith("refreshDecisionTable")
               for m in fake_ok.mutations), fake_ok.mutations)
@@ -1783,19 +1801,18 @@ def test_refresh_cli_incremental_gate():
     check("enabled incremental reports mode=incremental",
           payload.get("mode") == "incremental", payload)
 
-    # An explicit override queues the no-op deliberately.
+    # The old override flag is kept so existing invocations still parse.
     fake_ovr = _FakeTransport(dry_run=False)
     rc, out = _run_cli_with_fake(
         refresh_cli,
         base + ["--incremental", "--allow-disabled-incremental", "--confirm", "--json"],
         fake_ovr)
-    check("--allow-disabled-incremental overrides the refusal", rc == 0, out[:300])
+    check("--allow-disabled-incremental still parses (no effect)", rc == 0, out[:300])
     check("overridden incremental posts the action",
           any(m[0] == "POST" and m[1].endswith("refreshDecisionTable")
               for m in fake_ovr.mutations), fake_ovr.mutations)
 
-    # An unreported flag cannot be gated on — warn and proceed rather than block
-    # a table the platform never described.
+    # An unreported flag changes nothing either.
     unknown = _sample_metadata()
     unknown.pop("isIncrementalSyncEnabled")
     fake_unk = _FakeTransport(dry_run=False, metadata=unknown)
@@ -1838,6 +1855,9 @@ def _csv_transport(**over):
               params=[_param("INPUT", "Region"),
                       _param("OUTPUT", "DiscountPercent", DataType="Percent")])
     kw.update(over)
+    # Create mints one Draft file-import version; tests override for other shapes.
+    kw["metadata"].setdefault("decisionTableFileImportVersions",
+                              [{"versionNumber": 1, "versionStatus": "Draft"}])
     return _FakeTransport(**kw)
 
 
@@ -1935,6 +1955,12 @@ def test_upload_cli_preview_vs_confirm(tmp_csv):
     file_posts = [m for m in fake_c.mutations if m[0] == "POST" and "/file" in m[1]]
     check("upload confirm POSTs the fileId to the /file sub-resource",
           len(file_posts) == 1, fake_c.mutations)
+    # Rows posted without versionNumber belong to no version and the lookup
+    # answers No Match (measured on a 264 scratch org, 2026-11-30).
+    check("upload confirm scopes the /file POST to the table's only version",
+          file_posts and file_posts[0][1].endswith("/file?versionNumber=1"), file_posts)
+    check("a sole Draft version is activated with activate_decision_table.py",
+          "activate_decision_table.py" in json.loads(out).get("nextStep", ""), out)
     check("upload confirm POSTs a bare append body (fileId only, no deleteAllRows)",
           file_posts and file_posts[0][2] == {"fileId": "068xx0000000001AAA"}, file_posts)
     summary = json.loads(out)
@@ -1943,12 +1969,49 @@ def test_upload_cli_preview_vs_confirm(tmp_csv):
           summary)
 
 
+def test_upload_cli_version_resolution(tmp_csv):
+    print("test_upload_cli_version_resolution")
+    two = _sample_metadata(dataSourceType="CsvUpload", sourceObject="CSV",
+                           decisionTableFileImportVersions=[
+                               {"versionNumber": 1, "versionStatus": "Active"},
+                               {"versionNumber": 2, "versionStatus": "Draft"}])
+    base = ["--target-org", "x", "--developer-name", "RLM_CsvUploadTable",
+            "--csv", tmp_csv, "--confirm", "--json"]
+    fake = _csv_transport(dry_run=False, metadata=dict(two))
+    rc, out = _run_cli_with_fake(upload_cli, base, fake)
+    check("several versions without --version-number exits 1 before any write",
+          rc == 1 and fake.mutations == [], (rc, fake.mutations))
+    check("the refusal names the flag", "--version-number" in json.loads(out).get("error", ""), out)
+    fake = _csv_transport(dry_run=False, metadata=dict(two))
+    rc, out = _run_cli_with_fake(upload_cli, base + ["--version-number", "2"], fake)
+    check("--version-number 2 uploads to version 2",
+          rc == 0 and any(m[1].endswith("/file?versionNumber=2") for m in fake.mutations),
+          (rc, fake.mutations))
+    check("a Draft version in a multi-version table is activated in Setup",
+          "in Setup" in json.loads(out).get("nextStep", ""), out)
+    fake = _csv_transport(dry_run=False, metadata=dict(two))
+    rc, out = _run_cli_with_fake(upload_cli, base + ["--version-number", "1"], fake)
+    check("an Active version is refreshed with --version-number",
+          rc == 0 and "refresh_decision_table.py --version-number 1"
+          in json.loads(out).get("nextStep", ""), out)
+    fake = _csv_transport(dry_run=False, metadata=dict(two))
+    rc, _ = _run_cli_with_fake(upload_cli, base + ["--version-number", "3"], fake)
+    check("an unknown --version-number exits 1 before any write",
+          rc == 1 and fake.mutations == [], (rc, fake.mutations))
+    none = _sample_metadata(dataSourceType="CsvUpload", sourceObject="CSV",
+                            decisionTableFileImportVersions=[])
+    fake = _csv_transport(dry_run=False, metadata=none)
+    rc, _ = _run_cli_with_fake(upload_cli, base, fake)
+    check("a table with no file-import version exits 1 before any write",
+          rc == 1 and fake.mutations == [], (rc, fake.mutations))
+
+
 def test_upload_cli_file_submission_failure_emits_fileid(tmp_csv):
     print("test_upload_cli_file_submission_failure_emits_fileid")
     # Preserve the ContentVersion id when submission fails so callers can clean up.
     fake = _csv_transport(dry_run=False)
 
-    def _fail_file_post(record_id, file_id, *, dry_run=None):
+    def _fail_file_post(record_id, file_id, version_number, *, dry_run=None):
         raise DecisionTableClientError("file sub-resource POST rejected",
                                        error_codes=["UNKNOWN_EXCEPTION"])
 
@@ -2174,7 +2237,7 @@ def main():
               test_deactivate_cli_preview_vs_confirm, test_refresh_cli_preview_vs_confirm,
               test_refresh_cli_exits_nonzero_on_bad_outcomes,
               test_refresh_cli_soft_success_when_status_absent,
-              test_refresh_cli_incremental_gate,
+              test_refresh_cli_has_no_incremental_gate,
               test_describe_cli_shows_incremental_flag,
               test_delete_cli_requires_confirm, test_delete_cli_returns_platform_error,
               test_delete_cli_failure_emits_json,
@@ -2198,6 +2261,7 @@ def main():
     test_upload_cli_missing_header_blocks(csv_path)
     test_upload_cli_utf8_bom_header_accepted(csv_path)
     test_upload_cli_preview_vs_confirm(csv_path)
+    test_upload_cli_version_resolution(csv_path)
     test_upload_cli_file_submission_failure_emits_fileid(csv_path)
     test_upload_cli_waits_for_new_terminal_status(csv_path)
     test_upload_cli_returns_platform_terminal_errors(csv_path)
@@ -2206,8 +2270,7 @@ def main():
     import shutil
     shutil.rmtree(tmpdir, ignore_errors=True)
 
-    print(f"\n{_PASS} passed, {_FAIL} failed.")
-    return 1 if _FAIL else 0
+    return harness.finish()
 
 
 if __name__ == "__main__":

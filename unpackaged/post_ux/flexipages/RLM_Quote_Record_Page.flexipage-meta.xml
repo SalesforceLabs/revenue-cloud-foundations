@@ -43,6 +43,9 @@
                             <value>SyncQuote</value>
                         </valueListItems>
                         <valueListItems>
+                            <value>Quote.RLM_SyncQuoteToOpportunity</value>
+                        </valueListItems>
+                        <valueListItems>
                             <value>CreatePdf</value>
                         </valueListItems>
                         <valueListItems>
@@ -410,6 +413,16 @@
                 </fieldInstanceProperties>
                 <fieldItem>Record.ContractId</fieldItem>
                 <identifier>RecordContractIdField</identifier>
+            </fieldInstance>
+        </itemInstances>
+        <itemInstances>
+            <fieldInstance>
+                <fieldInstanceProperties>
+                    <name>uiBehavior</name>
+                    <value>none</value>
+                </fieldInstanceProperties>
+                <fieldItem>Record.PricingContractId</fieldItem>
+                <identifier>RecordPricingContractIdField</identifier>
             </fieldInstance>
         </itemInstances>
         <itemInstances>

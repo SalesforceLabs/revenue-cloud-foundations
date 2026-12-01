@@ -21,6 +21,7 @@ The pure payload/graph/overlay logic lives in ``_payload`` / ``_graph`` /
 """
 
 import json
+import os
 import subprocess
 import sys
 from typing import Any, Callable, Dict, List, Optional
@@ -53,6 +54,10 @@ class ExpressionSetClientError(RuntimeError):
         return code in self.error_codes
 
 
+# Platform error codes that mean the session or credentials are the problem.
+_AUTH_ERROR_CODES = frozenset({"INVALID_SESSION_ID", "INVALID_AUTH_HEADER"})
+
+
 def _extract_error_codes(text: str) -> List[str]:
     """Pull Salesforce ``errorCode`` values from a CLI error payload."""
     try:
@@ -69,6 +74,10 @@ def _extract_error_codes(text: str) -> List[str]:
 def _run_sf(
     args: List[str], *, input_text: Optional[str] = None, timeout: int = _REQUEST_TIMEOUT
 ) -> subprocess.CompletedProcess:
+    # `sf` writes ~/.sf/sf-<date>.log; where that is read-only (an agent sandbox) it
+    # dies with EPERM, which the error text would blame on the alias or auth.
+    env = dict(os.environ)
+    env.setdefault("SF_DISABLE_LOG_FILE", "true")
     try:
         return subprocess.run(
             ["sf", *args],
@@ -76,11 +85,18 @@ def _run_sf(
             text=True,
             input=input_text,
             timeout=timeout,
+            env=env,
         )
     except FileNotFoundError as exc:
+        # Name the org this call targeted, so the login command runs as printed;
+        # without one, describe the step.
+        org = (args[args.index("--target-org") + 1]
+               if "--target-org" in args[:-1] else None)
+        login = (f"`sf org login web --alias {org}`" if org
+                 else "`sf org login web` with the alias you pass as --target-org")
         raise ExpressionSetClientError(
             "The 'sf' CLI was not found on PATH. Install the Salesforce CLI and "
-            "authenticate to your org (`sf org login web --alias <alias>`)."
+            f"authenticate to your org ({login})."
         ) from exc
     except subprocess.TimeoutExpired as exc:
         raise ExpressionSetClientError(
@@ -175,12 +191,19 @@ def connect_request(
         error_codes = _extract_error_codes(stdout)
         detail = stdout or (result.stderr or "").strip()
         code_note = f" [{', '.join(error_codes)}]" if error_codes else ""
+        # The alias/auth hint only where it can be the cause: no platform error code (a
+        # CLI-level failure such as an unknown alias), or an auth code. A payload error such
+        # as INVALID_INPUT would otherwise send the operator to re-login.
+        hint = ""
+        if not error_codes or _AUTH_ERROR_CODES.intersection(error_codes):
+            hint = (
+                f"\n\nConfirm the SF CLI alias is correct (this is the *sf* alias, e.g. "
+                f"'rlm-base__beta', not the CCI alias) and that you are "
+                f"authenticated (`sf org login web --alias {target_org}`)."
+            )
         raise ExpressionSetClientError(
             f"sf api request {method} '{path}' failed for org '{target_org}'"
-            f"{code_note}:\n{detail}\n\n"
-            f"Confirm the SF CLI alias is correct (this is the *sf* alias, e.g. "
-            f"'rlm-base__beta', not the CCI alias) and that you are "
-            f"authenticated (`sf org login web --alias {target_org}`).",
+            f"{code_note}:\n{detail}{hint}",
             error_codes=error_codes,
             body=stdout,
             returncode=result.returncode,
@@ -228,8 +251,12 @@ def sobjects_request(
 
 
 def soql_literal(value: Any) -> str:
-    """Escape a value for safe interpolation inside a single-quoted SOQL literal."""
-    return str(value).replace("\\", "\\\\").replace("'", "\\'")
+    """Escape a value for safe interpolation inside a single-quoted SOQL literal.
+
+    Backslash, quote, newline and carriage return, the rule of scripts/soql_literal.py.
+    """
+    text = str(value).replace("\\", "\\\\").replace("'", "\\'")
+    return text.replace("\n", "\\n").replace("\r", "\\r")
 
 
 def soql_query(

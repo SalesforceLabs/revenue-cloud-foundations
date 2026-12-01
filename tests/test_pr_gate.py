@@ -15,19 +15,31 @@ import io
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "scripts", "ai"))
 
 import pr_gate  # noqa: E402
 import check_plan_readme_consistency  # noqa: E402
+from _harness import Harness  # noqa: E402  (tests/ is on sys.path when run directly)
 
-PASSED = 0
-FAILED = []
+# Run as if outside any git hook. A hook exports GIT_DIR and friends, which would aim every fixture
+# and every script under test at this repository instead of a throwaway one; one fixture once wrote
+# its identity into the developer's .git/config that way (todo 237).
+# GIT_CONFIG* would inject config into every fixture, past GIT_CONFIG_GLOBAL/SYSTEM; the ceiling
+# and discovery variables only narrow where git looks, so they stay.
+for _var in [v for v in os.environ
+             if v in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                      "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+                      "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+             or v.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+    os.environ.pop(_var)
+
 # The shell vocabulary, module-scoped because it had five copies with three different contents, and
 # the copies disagreed: `[[ … ]]` and `while true` were accepted by some rules and refused by others,
 # so two correct respellings failed. Anything comparing shell words uses these (the function-scoped
@@ -74,7 +86,7 @@ SHELL_NO_OPS = (":", "true", "false")
 SHELL_OPENERS = ("if", "elif", "while", "until", "for", "case")
 # EXPECTED is a bare literal on purpose. Deriving it from the workflow's shape self-cancelled: a
 # silenced loop decremented the expectation by exactly what it stopped checking, so the invariant
-# read PASSED == EXPECTED with checks missing. A literal has to be raised by hand, which is the point.
+# read the count as complete with checks missing. A literal has to be raised by hand, which is the point.
 
 
 @contextmanager
@@ -111,14 +123,9 @@ def check_named(name):
     return next((c for c in pr_gate.CHECKS if c["name"] == name), None)
 
 
-def check(label, condition, detail=""):
-    global PASSED
-    if condition:
-        PASSED += 1
-        print(f"  [PASS] {label}")
-    else:
-        FAILED.append(label)
-        print(f"  [FAIL] {label}" + (f"\n         {detail}" if detail else ""))
+# EXPECTED (the exact number of checks a complete run makes) is set at the bottom of this file.
+harness = Harness("PR gate")
+check = harness.check
 
 
 def upgrade_flag(word):
@@ -135,14 +142,23 @@ def upgrade_flag(word):
     return word == "--upgrade" or bool(re.fullmatch(r"-[A-Za-z]+", word) and "U" in word[1:])
 
 
+def span_of(src, start, end, label):
+    """The source from `start` up to `end`, or "" with a reported failure: body_of()'s guard against a
+    rename, for a region that does not end at the next top-level `def`."""
+    found = start in src and end in src.split(start, 1)[-1]
+    check(f"{label} still runs from {start!r} to {end!r}, so the rules scoped to it still apply",
+          found, "not found — rename the markers in this file too")
+    return src.split(start, 1)[1].split(end, 1)[0] if found else ""
+
+
 def body_of(src, marker, label):
     """The source between `marker` and the next top-level `def`, or "" with a reported failure.
 
     Three rules scope themselves to one function by splitting on its `def` line and taking `[1]`. That
     index is a crash whenever the function is renamed — a legitimate refactor, since nothing pins those
-    names — and a crash here is worse than a failure: the suite's own count is an invariant ("N checks
-    ran and N were expected"), so an exception partway through discards every remaining assertion *and*
-    the invariant that would have reported their absence. A consistent rename of
+    names — and a crash here is worse than a failure: it discards every remaining assertion, and the
+    run then reports only that it aborted, not which rules never ran. Before the shared harness it
+    discarded the count check that would have reported their absence too. A consistent rename of
     `run_cci_reference_drift` aborted the run at 456 of 503 with no `[FAIL]` printed at all. Two earlier
     rounds each shipped one of these; collecting the pattern in one place is the only way the next
     caller inherits the guard instead of repeating the bug.
@@ -254,10 +270,37 @@ check("a cumulusci.yml change selects the CCI reference drift check",
       "cci_reference_drift" in sel, sel)
 sel = selected_names(["docs/erds/erd-data.json"])
 check("an ERD data change selects the ERD count check", "erd_doc_counts" in sel, sel)
-# Local Markdown links can target any repository file. The cheap navigation baseline
-# therefore runs for every non-empty change, while unrelated expensive checks stay skipped.
+# tests/test_external_credentials.py (yaml_offline_suites) scans every file under force-app/,
+# templates/ and unpackaged/ for a committed 12-digit parameterValue (todo 481). Each probe sits
+# outside the narrower subtrees the check also lists, so trimming one of those three roots fails here.
+for _probe in ("force-app/main/default/namedCredentials/X.namedCredential-meta.xml",
+               "templates/objects/X/X.object-meta.xml",
+               "unpackaged/post_tso/externalCredentials/X.externalCredential-meta.xml"):
+    check(f"a change to {_probe} selects yaml_offline_suites (the committed AWS account id scan)",
+          "yaml_offline_suites" in selected_names([_probe]), selected_names([_probe]))
+# Local Markdown links can target any repository file, a numbered branch or a private-tree
+# citation can appear in any tracked text file, and a file force-added anywhere .dockerignore
+# excludes drops out of a local image, and an AGENTS.md DO NOT item (an access token as a target
+# org) can be broken in any .py or .sh file. The six cheap whole-repo checks (navigation baseline,
+# release_refs, dockerignore, private_refs, api_version_pins, do_not_rules) therefore run for every
+# non-empty change, while unrelated expensive checks stay skipped.
+# docker/compose.yaml used to be that path; it forwards RLM_AWS_ACCOUNT_ID now, which
+# yaml_offline_suites asserts (todo 481), so a file nothing reads stands in for it.
+sel = selected_names(["docker/motd.sh"])
+check("an otherwise unrelated path selects only the six whole-repo baselines",
+      sel == {"agent_tooling", "release_refs", "dockerignore", "private_refs",
+              "api_version_pins", "do_not_rules"}, sel)
+# docker/Dockerfile used to be that unrelated path; it names the Node major line now, so it selects
+# the one cheap check that compares it with .nvmrc — and still nothing expensive.
 sel = selected_names(["docker/Dockerfile"])
-check("an otherwise unrelated path selects only the navigation baseline", sel == {"agent_tooling"}, sel)
+check("a Dockerfile change selects the Node-line check and nothing expensive",
+      sel == {"agent_tooling", "release_refs", "dockerignore", "private_refs",
+              "api_version_pins", "do_not_rules", "node_line"}, sel)
+# A trigger list mirroring .dockerignore once let a force-added file under an excluded path skip
+# the suite that checks every tracked file still reaches the image (PR review, todo 357).
+for _forced in (".env.example", ".harness/README.md", "logs/probe.txt"):
+    check(f"a change that only force-adds {_forced} selects the dockerignore check",
+          "dockerignore" in selected_names([_forced]), selected_names([_forced]))
 # A suffix selector, for the check that walks every .md in the repo. Prefix triggers left
 # the root README and seven datasets/**/README.md build-step citations unable to select the
 # suite that audits them.
@@ -269,11 +312,29 @@ check("a data plan README selects the build-step check",
           ["datasets/sfdmu/qb/en-US/qb-billing/README.md"]))
 check("a non-markdown file does not select it via the suffix",
       "doc_build_steps" not in selected_names(["robot/x.robot"]))
-check("only the whole-repo check carries a suffix selector",
-      [c["name"] for c in pr_gate.CHECKS if c.get("suffixes")] == ["doc_build_steps"],
+check("the footer gate runs `check --active` and selects on the snapshot tree, the tool and the manifest",
+      [x for x in pr_gate.CHECKS if x["name"] == "doc_snapshot_footers"][0]["cmd"]
+      == ["python", "scripts/doc_snapshot/check.py", "--active"]
+      and all("doc_snapshot_footers" in selected_names([f]) for f in (
+          "docs/salesforce/264/dev-guide/articles/x.md", "scripts/doc_snapshot/check.py",
+          ".claude/skill-manifest.yml"))
+      and "doc_snapshot_footers" not in selected_names(["robot/x.robot"]),
+      selected_names(["scripts/doc_snapshot/check.py"]))
+check("only the whole-repo checks carry a suffix selector",
+      [c["name"] for c in pr_gate.CHECKS if c.get("suffixes")]
+      == ["permission_set_dependencies", "doc_build_steps"],
       [c["name"] for c in pr_gate.CHECKS if c.get("suffixes")])
+check("a permission set selects the Account/Contact dependency check via the suffix",
+      "permission_set_dependencies" in selected_names(
+          ["unpackaged/post_billing_ui/permissionsets/RLM_BillingUI.permissionset-meta.xml"]))
 check("a harness change selects the harness suites",
       "harness_suites" in selected_names(["scripts/txn_data_harness/cli.py"]))
+# scripts/sf_errors.py is imported by the docgen scripts, the harness probe and the tasks, so an
+# edit to it must run every suite that exercises one of its callers.
+check("the shared sf error helper selects every suite whose code imports it",
+      {"docgen_suite", "harness_suites", "requests_offline_suites", "stdlib_offline_suites"}
+      <= selected_names(["scripts/sf_errors.py"]),
+      selected_names(["scripts/sf_errors.py"]))
 check("an empty change set selects nothing", selected_names([]) == set())
 # Triggers are path prefixes, not substrings: a vendored or nested lookalike must not
 # select a check that has no authority over it.
@@ -346,7 +407,8 @@ check("a suite is never run twice — no dedicated check's suite is also in a bu
 CMD_WORDS = {"python", "-m", "pytest", "-q", "check", "--check"}
 # Words admitted only for the one check that declares them, not for CHECKS at large — the
 # scoping the global CMD_WORDS set cannot express.
-PER_CHECK_EXTRA_WORDS = {"plan_readme_consistency": {"--strict"}}
+PER_CHECK_EXTRA_WORDS = {"plan_readme_consistency": {"--strict"}, "data_plan_audit": {"audit"},
+                         "doc_snapshot_footers": {"--active"}, "post_ux_generated": {"--post-ux"}}
 bad_words = sorted({w for c in pr_gate.CHECKS for w in (c["cmd"] or ())
                     if w not in CMD_WORDS
                     and w not in PER_CHECK_EXTRA_WORDS.get(c["name"], set())
@@ -436,25 +498,55 @@ def first_party_imports(suite):
 
     Read from the AST rather than by regex, so a commented-out or string-mentioned import is not
     counted and an aliased one still is.
+
+    Dynamic loads count too (todo 488): `importlib.import_module("tasks.x")`, a suite's own
+    `load("x")` helper (tests/test_soql_option_hardening.py loads `tasks/x.py` that way), and
+    `spec_from_file_location(name, REPO / "tasks" / "x.py")`. Without them a suite that loads its
+    task modules dynamically had triggers no rule protected.
     """
     try:
         tree = ast.parse(pathlib.Path(os.path.join(REPO, suite)).read_text())
     except (OSError, SyntaxError):
         return set()
-    named = set()
+    named, paths = set(), set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module and not node.level:
             named.add(node.module)
         elif isinstance(node, ast.Import):
             named |= {a.name for a in node.names}
-    return {m.replace(".", "/") + ".py" for m in named
-            if os.path.exists(os.path.join(REPO, m.replace(".", "/") + ".py"))}
+        elif isinstance(node, ast.Call):
+            func = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
+            first = node.args[0] if node.args else None
+            text = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
+            if func == "import_module" and text:
+                named.add(text)
+            elif func == "load" and text:
+                named.add(f"tasks.{text}")
+            elif func == "spec_from_file_location" and len(node.args) > 1:
+                # In source order: ast.walk is breadth-first, which puts `"x.py"` before `"tasks"`.
+                consts = [n for n in ast.walk(node.args[1])
+                          if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+                parts = [n.value for n in sorted(consts, key=lambda n: (n.lineno, n.col_offset))]
+                if parts and parts[-1].endswith(".py"):
+                    paths.add("/".join(parts))
+    found = {m.replace(".", "/") + ".py" for m in named}
+    # A plain import can also resolve beside the suite: `python tests/<name>.py` puts tests/ on
+    # sys.path, so `from _harness import Harness` is tests/_harness.py (todo 568). Missing it let a
+    # harness change skip every check that runs a migrated suite outside the `tests/` triggers.
+    here = os.path.dirname(suite)
+    found |= {os.path.join(here, m.replace(".", "/") + ".py") for m in named}
+    return {p for p in found | paths if os.path.exists(os.path.join(REPO, p))}
 
 
-uncovered = sorted({f"{c['name']} runs {s}, which imports {m}, but triggers on neither"
-                    for c in pr_gate.CHECKS for s in suites_of(c)
-                    for m in first_party_imports(s)
-                    if not any(selects(t, m) for t in c["triggers"])})
+def uncovered_imports(checks):
+    # An `always` check runs on every change, so no change can leave it out.
+    return sorted({f"{c['name']} runs {s}, which imports {m}, but triggers on neither"
+                   for c in checks if not c.get("always") for s in suites_of(c)
+                   for m in first_party_imports(s)
+                   if not any(selects(t, m) for t in c["triggers"])})
+
+
+uncovered = uncovered_imports(pr_gate.CHECKS)
 check("a check triggers on the modules its own suites import, so a change to the code cannot select "
       "a set of checks that excludes the suite testing it",
       uncovered == [], uncovered)
@@ -462,6 +554,43 @@ check("that rule can see an uncovered import, rather than passing because the tr
       "to be complete today",
       first_party_imports("tests/test_expression_set_schema.py")
       >= {"tasks/expression_set_schema.py"})
+check("that rule also sees a module beside the suite (`from _harness import Harness` is "
+      "tests/_harness.py), so a harness change selects every check that runs a suite importing it",
+      "tests/_harness.py" in first_party_imports("tests/test_manage_flows.py"),
+      sorted(first_party_imports("tests/test_manage_flows.py")))
+check("that rule sees a module a suite loads dynamically: load(\"x\"), import_module and a spec loader",
+      first_party_imports("tests/test_soql_option_hardening.py")
+      >= {"tasks/rlm_currency.py", "tasks/rlm_test_agents.py", "tasks/rlm_validate_setup.py"}
+      and "tasks/rlm_deploy_with_fragments.py" in first_party_imports("tests/test_deploy_with_fragments.py"))
+# Each dynamic-load branch, on a synthetic suite outside the repo (first_party_imports joins an
+# absolute path to REPO as itself), so a branch cannot pass on the strength of another one.
+with tempfile.TemporaryDirectory() as _synth_dir:
+    for _label, _src, _want in (
+        ("importlib.import_module(\"tasks.x\")", "import importlib\nimportlib.import_module('tasks.soql_utils')\n",
+         "tasks/soql_utils.py"),
+        ("load(\"x\")", "load('rlm_currency')\n", "tasks/rlm_currency.py"),
+        ("spec_from_file_location", "import importlib.util\n"
+         "importlib.util.spec_from_file_location('m', REPO / 'tasks' / 'rlm_validate_setup.py')\n",
+         "tasks/rlm_validate_setup.py"),
+    ):
+        _synth = os.path.join(_synth_dir, "test_synthetic.py")
+        pathlib.Path(_synth).write_text(_src)
+        check(f"the import-coverage guard sees a synthetic suite's {_label}", _want in first_party_imports(_synth),
+              sorted(first_party_imports(_synth)))
+    pathlib.Path(_synth).write_text("importlib.import_module('tasks.no_such_module')\n")
+    check("and does not invent a module that is not in the repo", first_party_imports(_synth) == set(),
+          sorted(first_party_imports(_synth)))
+_by_name = {c["name"]: c for c in pr_gate.CHECKS}
+_missing_soql = [n for n in ("extend_stdctx_recovery", "sfdmu_id_lookup_wiring", "ux_tool_suite")
+                 if "tasks/soql_utils.py" not in _by_name[n]["triggers"]]
+check("extend_stdctx_recovery, sfdmu_id_lookup_wiring and ux_tool_suite trigger on tasks/soql_utils.py, "
+      "which the tasks they test read options through (todo 488)", _missing_soql == [], _missing_soql)
+_dropped = [dict(c, triggers=[t for t in c["triggers"] if t != "tasks/rlm_currency.py"])
+            if c["name"] == "requests_offline_suites" else c for c in pr_gate.CHECKS]
+check("dropping a dynamically loaded module's trigger (tasks/rlm_currency.py from "
+      "requests_offline_suites) fails the rule",
+      any("tasks/rlm_currency.py" in line and line.startswith("requests_offline_suites")
+          for line in uncovered_imports(_dropped)), uncovered_imports(_dropped))
 # The shared SFDMU parser module (pack 191) is executed transitively — the validator delegates its
 # primitives to it, and the two live-tree/synthetic README suites reach it through the validator —
 # but the import-coverage guard above cannot see that: the module lives under scripts/ (which
@@ -512,7 +641,7 @@ with tempfile.TemporaryDirectory() as fake_repo:
         # set until the claim became derived; now the trailing slash is produced by `os.path.isdir`,
         # so if the harness directories move while a `cmd` still names the old paths, there is no
         # directory entry to index. Four rules above had already reported that correctly — and then
-        # the traceback threw away the remaining ~445, including the `REACHED < EXPECTED` invariant
+        # the traceback threw away the remaining ~445, including the EXPECTED count
         # whose one job is announcing that a rule stopped running. Iterating a 1-slice keeps the
         # diagnosis with the rules that make it.
         for claimed_dir in sorted(c for c in pr_gate.CLAIMED_SUITES if c.endswith("/"))[:1]:
@@ -656,6 +785,141 @@ if os.path.exists(prepare):
 else:
     check("prepare-rlm-org.yml exists to compare pins against", False, "file missing")
 
+robot_requirements = os.path.join(REPO, "robot", "requirements.txt")
+if os.path.exists(robot_requirements):
+    with open(robot_requirements) as fh:
+        declared = {line.split(">")[0].split("=")[0].strip(): line.strip() for line in fh
+                    if line.strip() and not line.startswith("#")}
+    for package in ("robotframework", "robotframework-seleniumlibrary"):
+        check(f"the gate pins {package} exactly as robot/requirements.txt declares it",
+              pr_gate.PINS.get(package) == declared.get(package),
+              f"pr_gate={pr_gate.PINS.get(package)}, robot/requirements.txt={declared.get(package)}")
+else:
+    check("robot/requirements.txt exists to compare pins against", False, "file missing")
+
+# Install stages. CumulusCI 4.10.1 declares seleniumlibrary<6 and selenium<4, which the Robot suites
+# contradict, so one `pip install` of both is unresolvable; prepare-rlm-org.yml and the Dockerfile
+# install CumulusCI first and the Robot stack after, and the gate's CI step must do the same.
+def _gate_reqs(*extra):
+    out = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "ai", "pr_gate.py"),
+                          "--requirements", "--all", *extra],
+                         capture_output=True, text=True, cwd=REPO)
+    return out.stdout.split()
+
+_all = _gate_reqs()
+_s1, _s2 = _gate_reqs("--stage", "1"), _gate_reqs("--stage", "2")
+check("--requirements --all lists cumulusci before the Robot packages",
+      (pr_gate.PINS["cumulusci"] in _all
+                  and pr_gate.PINS["robotframework-seleniumlibrary"] in _all
+                  and _all.index(pr_gate.PINS["cumulusci"])
+                  < _all.index(pr_gate.PINS["robotframework-seleniumlibrary"])), _all)
+check("stage 1 carries CumulusCI and its setuptools floor, and no Robot package",
+      pr_gate.PINS["cumulusci"] in _s1 and "setuptools>=75.4" in _s1
+      and not any(x.startswith("robotframework") for x in _s1), _s1)
+check("stage 2 carries both Robot packages and no CumulusCI",
+      pr_gate.PINS["robotframework"] in _s2 and pr_gate.PINS["robotframework-seleniumlibrary"] in _s2
+      and pr_gate.PINS["cumulusci"] not in _s2, _s2)
+check("the stages together are exactly the unstaged list",
+      sorted(_s1 + _s2) == sorted(_all), (_s1, _s2, _all))
+_known = sorted(set(pr_gate.PINS.values()) | {x for v in pr_gate.CO_REQUIRES.values() for x in v})
+_per_stage = [_gate_reqs("--stage", str(n)) for n in range(1, pr_gate.STAGE_COUNT + 1)]
+check("every PINS and CO_REQUIRES spec appears in exactly one stage's output",
+      all(sum(spec in st for st in _per_stage) == 1 for spec in _known),
+      {spec: [i + 1 for i, st in enumerate(_per_stage) if spec in st] for spec in _known})
+check("stages are contiguous from 1 and each is non-empty under --all",
+      sorted(set(pr_gate.STAGE.values()) | {1}) == list(range(1, pr_gate.STAGE_COUNT + 1))
+      and all(_per_stage), (pr_gate.STAGE, _per_stage))
+with open(os.path.join(REPO, ".github", "workflows", "pr-checks.yml")) as _fh:
+    _wf_text = _fh.read()
+_n = pr_gate.STAGE_COUNT
+_seq = re.findall(r'^\s*(reqs="\$\(python scripts/ai/pr_gate\.py --requirements[^\n]*\)"'
+                  r'|python -m pip install --upgrade pip|python -m pip install \$\{reqs\})\s*$',
+                  _wf_text, re.M)
+_expect = (['reqs="$(python scripts/ai/pr_gate.py --requirements ${SEL})"',
+            "python -m pip install --upgrade pip"]
+           + sum(([f'reqs="$(python scripts/ai/pr_gate.py --requirements --stage {k} ${{SEL}})"',
+                   "python -m pip install ${reqs}"] for k in range(1, _n + 1)), []))
+check("the workflow upgrades pip once behind the unstaged check, then pairs each stage's assignment "
+      "with its own install, in order",
+      _seq == _expect, _seq)
+_blocks = re.findall(r'(if \[ -n "\$\{reqs\}" \]; then\n\s*python -m pip install[^\n]*\n\s*fi)',
+                     _wf_text)
+check("pip upgrade and every install sit inside a non-empty-reqs guard",
+      len(_blocks) == _n + 1, _blocks)
+
+# `--stage` selects among the lines `--requirements` prints, so on its own it must be refused rather
+# than silently ignored (a caller that dropped `--requirements` would otherwise run the whole gate).
+_bad = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "ai", "pr_gate.py"),
+                       "--stage", "1", "--all"], capture_output=True, text=True, cwd=REPO)
+check("--stage without --requirements is a usage error, not silently ignored",
+      _bad.returncode == 2 and "--stage only applies with --requirements" in _bad.stderr,
+      (_bad.returncode, _bad.stderr[-200:]))
+
+# Every statement that mentions `pr_gate.py ... --requirements` must run it one stage at a time: one
+# combined install of cumulusci and the Robot pins is ResolutionImpossible. No classification of what
+# a statement does with the output (a pip call, a redirect to a file, a `$(...)`) is attempted, because
+# every such classifier has a form that escapes it. Instead the rule is strict: in every tracked file
+# but a short allowlist of files that only DESCRIBE the flag, each logical statement (backslash
+# continuations joined) naming both must carry `--stage "$var"` inside an enclosing
+# `for var in 1..STAGE_COUNT; do` loop, i.e. no `done` between the loop header and the call. A lone
+# literal `--stage 1`, an unstaged call, or a call after the loop's `done` fails. A new installer
+# that mentions the flag in any other file fails here until it is staged or deliberately allowlisted.
+_stage_list = " ".join(str(n) for n in range(1, pr_gate.STAGE_COUNT + 1))
+_DESCRIBE_ONLY = {
+    "tests/test_pr_gate.py": "this suite",
+    "scripts/ai/pr_gate.py": "the flag's own definition and help",
+    "scripts/ai/README.md": "the option table and prose describing the flag",
+    ".github/workflows/pr-checks.yml": "pinned literal stage form, asserted by the workflow tests",
+}
+_tracked = [x for x in subprocess.run(["git", "ls-files", "-z"], capture_output=True,
+                                      cwd=REPO).stdout.decode("utf-8", "surrogateescape").split("\0") if x]
+_mentions, _unstaged, _unreadable = {}, [], []
+for _rel in _tracked:
+    if _rel in _DESCRIBE_ONLY:
+        continue
+    _path = os.path.join(REPO, _rel)
+    if not os.path.isfile(_path):  # a symlink to a directory, or a submodule
+        continue
+    try:
+        with open(_path, "rb") as _fh:
+            _raw = _fh.read()
+    except OSError as _exc:
+        _unreadable.append((_rel, str(_exc)))
+        continue
+    if b"--requirements" not in _raw or b"pr_gate.py" not in _raw:
+        continue
+    try:
+        _text = _raw.decode("utf-8")
+    except UnicodeDecodeError:
+        _unreadable.append((_rel, "mentions the flag but is not UTF-8"))
+        continue
+    _joined = re.sub(r"\\\n\s*", " ", _text)
+    for _m in re.finditer(r"^.*$", _joined, re.M):
+        _st = _m.group(0)
+        if "pr_gate.py" not in _st or "--requirements" not in _st:
+            continue
+        _mentions.setdefault(_rel, []).append(_st.strip())
+        _var = re.search(r'--stage\s+"?\$\{?(\w+)\}?"?', _st)
+        _ok = False
+        if _var:
+            _hdr = list(re.finditer(r"\bfor\s+" + _var.group(1) + r"\s+in\s+" + _stage_list
+                                    + r"\s*;?\s*do\b", _joined[:_m.end()]))
+            # the nearest header before the call, and no `done` between it and the call
+            _ok = bool(_hdr) and not re.search(r"\bdone\b", _joined[_hdr[-1].end():_m.start()
+                                                                    + _st.find("pr_gate.py")])
+        if not _ok:
+            _unstaged.append((_rel, _st.strip()[:160]))
+check("every tracked file that reads `--requirements` is readable (a file that cannot be read fails, "
+      "it is not skipped)", not _unreadable, _unreadable)
+check("every statement naming `pr_gate.py --requirements` outside the describe-only files sits in a "
+      f"`for var in {_stage_list}` loop and passes that variable as --stage", not _unstaged, _unstaged)
+check("the sweep found the installers it is about (so it is not passing on an empty set)",
+      {"docs/guides/local-installation.md", "docs/guides/dev-environment-setup.md",
+       "scripts/ai/gate_python.py", "scripts/bash/update-toolchain.sh"} <= set(_mentions),
+      sorted(_mentions))
+
+# The repo-wide pin rule (every `uses` in every workflow is a full SHA) lives in
+# tests/test_workflow_policy.py, which reads the parsed YAML; it runs in yaml_offline_suites.
 print("\nThe workflow that runs the gate cannot be quietly defanged")
 # The gate is only as real as the job that invokes it, and every way of disabling that job
 # leaves a green PR behind — which is the exact failure #264-58 exists to fix, one level up.
@@ -1226,7 +1490,7 @@ if os.path.exists(workflow):
         return found[0] if len(found) == 1 else (None, {})
 
     gate_job_name, gate_job = job_with("scripts/ai/pr_gate.py",
-                                       exclude=("--requirements", "--list", "--help"))
+                                       exclude=("--requirements", "--needs-node", "--list", "--help"))
     check("exactly one job runs the gate", gate_job_name, list(doc.get("jobs") or {}))
     # A whitelist of job keys, not a search for `if:`. `continue-on-error:` at job level, and
     # `defaults: {run: {shell: …}}` — which replaces the shell for *every* step in the job and so
@@ -1259,10 +1523,12 @@ if os.path.exists(workflow):
     # rest of the file, not about the step, and it is the argument that stops being true after an edit.
     STEP_KEYS = {"Checkout repository": {"name", "uses", "with"},
                  "Set up Python": {"name", "uses", "with"},
+                 "Set up Node": {"name", "uses", "with"},
                  "Resolve the base ref": {"name", "id", "env", "run"},
                  "Install only what the selection needs": {"name", "env", "run"},
                  "Run the gate": {"name", "run"},
-                 "Branch scope": {"name", "if", "env", "run"}}
+                 "Branch scope": {"name", "if", "env", "run"},
+                 "Commit signatures": {"name", "if", "env", "run"}}
     for step in gate_job.get("steps") or []:
         name = step.get("name")
         if name not in STEP_KEYS:
@@ -1304,8 +1570,8 @@ if os.path.exists(workflow):
           "timeout-minutes" not in gate_job
           or (str(gate_job["timeout-minutes"]).isdigit()
               and int(gate_job["timeout-minutes"]) >= 10), gate_job.get("timeout-minutes"))
-    # Two loops below run once per step, so adding a step moves the total count and the invariant at
-    # the bottom of this file fails with "raise EXPECTED". That is deliberate and not a derivation:
+    # Two loops below run once per step, so adding a step moves the total count and the run fails
+    # with a CHECK COUNT line until EXPECTED, at the bottom of this file, is raised. That is deliberate and not a derivation:
     # deriving the terms from the workflow made them self-cancel, which is how a silenced loop kept
     # the count intact. Raising the literal by hand is the review step the failure exists to force.
 
@@ -1719,7 +1985,8 @@ if os.path.exists(workflow):
     # not a command in itself.
     ALLOWED_ASSIGN = ("attempt=1", "code=$?", "attempt=$((attempt + 1))",
                       'SEL="--all"', 'SEL="--base ${BASE}"')
-    SCRIPTS = ("scripts/ai/pr_gate.py", "scripts/ai/check_branch_scope.py")
+    SCRIPTS = ("scripts/ai/pr_gate.py", "scripts/ai/check_branch_scope.py",
+               "scripts/ai/check_commit_signatures.py")
     # `set` was in HARMLESS, which is the same mistake this round already fixed for `git` and
     # `python`: a builtin whose *arguments* decide what runs is not harmless. `set --` builds the
     # checker's argv, so appending `set -- --base HEAD --head HEAD --no-fetch` before the retry loop
@@ -1957,7 +2224,7 @@ if os.path.exists(workflow):
         return len(segs) == 1 and segs[0][0].split()[:1] == ["echo"]
 
     found_gate = steps_named(gate_job, "scripts/ai/pr_gate.py",
-                             exclude=("--requirements", "--list", "--help"))
+                             exclude=("--requirements", "--needs-node", "--list", "--help"))
     # Reachability for the other shell steps, and stated precisely, because the first version of this
     # comment claimed an early exit there "ends the job" — each `run:` is its own shell, so it ends
     # that *step*, successfully, and the job continues. What it actually costs: the resolver exits
@@ -1972,7 +2239,7 @@ if os.path.exists(workflow):
     # (−1 check) and joins this one (+1 check), so the total-count invariant sees no change while
     # `JOB_CONTROL` silently stops applying to the step that carries the retry loop. Two commits get
     # you there and the first is the one the rename failure message prescribes.
-    NAMED_SHELL_STEPS = ("Run the gate", "Branch scope")
+    NAMED_SHELL_STEPS = ("Run the gate", "Branch scope", "Commit signatures")
     others = [s for s in (gate_job.get("steps") or [])
               if "run" in s and s.get("name") not in NAMED_SHELL_STEPS]
     for step in others:
@@ -2287,6 +2554,40 @@ if os.path.exists(workflow):
               not foreign_commands(scope_step), foreign_commands(scope_step))
         check("the branch-scope step neither redirects nor substitutes",
               not rewrites(scope_step), rewrites(scope_step))
+    # Commit signatures (todo 264) has branch scope's exposure — an `if:`, an env block and a retry
+    # loop that reads `$?` — so the same properties are pinned here, minus the fork branch it does
+    # not have. Its control flow is pinned in JOB_CONTROL and its keys in STEP_KEYS.
+    SIGS_SCRIPT = "scripts/ai/check_commit_signatures.py"
+    SIGS_CMD = 'python scripts/ai/check_commit_signatures.py --pr "${PR}"'
+    found_sigs = steps_named(gate_job, SIGS_SCRIPT)
+    check("exactly one step checks commit signatures", len(found_sigs) == 1, len(found_sigs))
+    if len(found_sigs) == 1:
+        sig_step = found_sigs[0]
+        check("the signature step runs on pull requests, the only event with a PR number",
+              sig_step.get("if") == "github.event_name == 'pull_request'", sig_step.get("if"))
+        SIGS_ENV = {"PR": "${{ github.event.pull_request.number }}",
+                    "GH_TOKEN": "${{ secrets.GITHUB_TOKEN }}"}
+        check("its PR number is the event's, per key (SIGS_ENV)",
+              (sig_step.get("env") or {}) == SIGS_ENV, sig_step.get("env"))
+        seq = shell_of(sig_step)
+        called = [i for i, ln in enumerate(seq) if foreground(ln, SIGS_SCRIPT)]
+        check("the signature checker is invoked as a bare command with the event's PR (SIGS_CMD)",
+              called and all(argv_in(invoking_segment(seq[i], SIGS_SCRIPT), (SIGS_CMD,))
+                             for i in called),
+              [invoking_segment(seq[i], SIGS_SCRIPT) for i in called] or seq)
+        captures = [j for j, ln in enumerate(seq) if ln == "code=$?"]
+        check("its real exit code is what the retry loop reads, captured once, right after it",
+              bool(called) and captures == [i + 1 for i in called],
+              f"captures at {captures}, invocations at {called}")
+        check("nothing in the signature step ends the shell before the checker runs",
+              not escapes_early(sig_step, after=SIGS_SCRIPT),
+              escapes_early(sig_step, after=SIGS_SCRIPT))
+        check("every segment of the signature step runs a command the step is meant to run",
+              not foreign_commands(sig_step), foreign_commands(sig_step))
+        check("the signature step neither redirects nor substitutes",
+              not rewrites(sig_step), rewrites(sig_step))
+    check("that pin rejects a hardcoded PR number",
+          not argv_in("python scripts/ai/check_commit_signatures.py --pr 1", (SIGS_CMD,)))
     # Where the flag appears, not merely that it appears in an executed line. Searching the whole
     # shell passed the mutation that removes --pr, because the fork branch *echoes* the words
     # "needs --pr" while explaining its absence. Third instance in this round of the same shape:
@@ -2306,7 +2607,7 @@ if os.path.exists(workflow):
     check("that rule rejects a checker whose verdict is discarded",
           not pr_arg('            python scripts/ai/check_branch_scope.py --pr 1 || true'))
     check("that rule rejects --pr echoed beside a real argument list on one line",
-          not pr_arg('            set -- --base origin/264 --head HEAD; '
+          not pr_arg('            set -- --base origin/main --head HEAD; '
                      'echo "STACKED needs --pr and is off"'))
     # Controls for the step-scoped rules. Each feeds the real predicate a mutated step, because a
     # control that only re-states its own input tests nothing: the previous `continue-on-error`
@@ -2807,8 +3108,8 @@ if os.path.exists(workflow):
     # Unconditional, which it was not: guarding this with `if "while" in shell` made the rule
     # conditional on the very token it protects, so replacing the loop with a one-shot
     # `set +e; …; code=$?` that never exits with `$code` skipped *both* checks. That mutation was
-    # caught only by the total-count invariant — and its failure message says "update EXPECTED
-    # deliberately", so the natural response to it merges the defect. A guard that disappears with
+    # caught only by the total-count invariant — and its failure message then said "update EXPECTED
+    # deliberately", so the natural response to it merged the defect. A guard that disappears with
     # the thing it guards is worse than no guard, because the suite still reports success.
     check("the checker's exit code is what the step exits with, whatever the retry shape",
           re.search(r'if \[ "\$code" -ne 2 \]; then exit "\$code"; fi', shell), shell)
@@ -2978,14 +3279,19 @@ if os.path.exists(workflow):
     # the round-6 mistake — a rule scoped to the thing it protects — one level up, at job scope. So the
     # job is whitelisted whole: which steps exist, which actions they may use, and what their shell may
     # say. Four of these five shapes survived the round-8 suite.
-    JOB_STEPS = ["Checkout repository", "Set up Python", "Resolve the base ref",
-                 "Install only what the selection needs", "Run the gate", "Branch scope"]
-    JOB_USES = {"Checkout repository": "actions/checkout", "Set up Python": "actions/setup-python"}
-    # Tag or full commit SHA, and the SHA is the one to prefer: pinning to a 40-hex commit is how a
-    # movable tag stops being trusted, and the first version of this rule compared the whole `uses:`
-    # string against `@v6` — refusing the stronger pin while admitting the weaker one, for a rule
-    # whose stated purpose is that neither action can patch the tree.
-    REF = re.compile(r"^(v\d+(?:\.\d+){0,2}|[0-9a-f]{40})$")
+    JOB_STEPS = ["Checkout repository", "Set up Python", "Set up Node", "Resolve the base ref",
+                 "Install only what the selection needs", "Run the gate", "Branch scope",
+                 "Commit signatures"]
+    # setup-node installs a runtime on the runner and touches no file in the checkout; its one input
+    # is pinned below to `.nvmrc`, so it cannot be pointed at another Node line.
+    JOB_USES = {"Checkout repository": "actions/checkout", "Set up Python": "actions/setup-python",
+                "Set up Node": "actions/setup-node"}
+    # A full commit SHA only. A tag can be repointed, which is how a pinned action stops being
+    # trusted; the ESAG GitHub Actions Security Guide requires SHA pins, and the repository's
+    # "require full-length commit SHA" setting refuses anything else at "Set up job". (The first
+    # version of this rule compared the whole `uses:` string against `@v6`, refusing the stronger
+    # pin; the second accepted a tag or a SHA.)
+    REF = re.compile(r"^[0-9a-f]{40}$")
 
     def pinned_use(value):
         """Split a `uses:` into its action and whether the ref is a tag or a commit SHA.
@@ -3006,7 +3312,10 @@ if os.path.exists(workflow):
     # is decided inside `pip_install_ok`, not by a constant here.
     PIP_PAYLOAD = "${reqs}"
     JOB_ASSIGN = ALLOWED_ASSIGN + (
-        'reqs="$(python scripts/ai/pr_gate.py --requirements ${SEL})"',)
+        'reqs="$(python scripts/ai/pr_gate.py --requirements ${SEL})"',
+        'reqs="$(python scripts/ai/pr_gate.py --requirements --stage 1 ${SEL})"',
+        'reqs="$(python scripts/ai/pr_gate.py --requirements --stage 2 ${SEL})"',
+        'node="$(python scripts/ai/pr_gate.py --needs-node ${SEL})"',)
     # A redirection is how a step writes to the checkout, so its *target* is the rule. The four
     # GitHub-provided files are how steps legitimately pass values on; /dev/null is how `git rev-parse
     # --verify` stays quiet.
@@ -3072,6 +3381,10 @@ if os.path.exists(workflow):
             return set_line_ok(words)
         if re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", w0):
             return re.sub(r"\s+", "", seg) in [re.sub(r"\s+", "", f) for f in JOB_ASSIGN]
+        if w0 == "npm":
+            # One form only: a clean install from the committed lockfile with install scripts off.
+            # `npm install` would rewrite the lockfile, and a dependency's postinstall is code.
+            return " ".join(words) == "npm ci --ignore-scripts --no-audit --no-fund"
         if w0 == "git":
             # Pinning the subcommand and not its arguments left the base ref writable *locally*:
             # `git fetch . "+HEAD:refs/remotes/origin/${BASE_REF}"` moves origin/<base> onto the PR
@@ -3329,10 +3642,10 @@ if os.path.exists(workflow):
     used = {s.get("name"): s["uses"] for s in job_steps if "uses" in s}
     check("and uses only the two pinned actions, neither of which patches the tree (JOB_USES)",
           {n: pinned_use(v)[0] for n, v in used.items()} == JOB_USES, used)
-    check("each pinned to a release tag or a commit SHA, so what runs before the gate is not a "
-          "moving target",
+    check("each pinned to a full commit SHA, so what runs before the gate is not a moving target",
           all(pinned_use(v)[1] for v in used.values()), used)
-    for label, spelling, ok in (("a release tag", "actions/checkout@v6", True),
+    for label, spelling, ok in (("a release tag", "actions/checkout@v6", False),
+                                ("a short SHA", "actions/checkout@" + "a" * 12, False),
                                 ("a full commit SHA", "actions/checkout@" + "a" * 40, True),
                                 ("a branch name", "actions/checkout@main", False),
                                 ("no ref at all", "actions/checkout", False)):
@@ -3346,7 +3659,8 @@ if os.path.exists(workflow):
     # against actually comes from: `BASE: HEAD` leaves both permitted `SEL` lines untouched and makes
     # the selection `HEAD...HEAD`. So the inputs are pinned alongside the identities.
     JOB_WITH = {"Checkout repository": {"fetch-depth": "0", "persist-credentials": "false"},
-                "Set up Python": {"python-version": None}}
+                "Set up Python": {"python-version": None},
+                "Set up Node": {"node-version-file": ".nvmrc", "package-manager-cache": "false"}}
     JOB_ENV = {"Resolve the base ref": {"BASE_REF": "${{ github.base_ref }}"},
                "Install only what the selection needs": {"BASE": "${{ steps.base.outputs.ref }}"}}
     def inputs_of(step):
@@ -3376,7 +3690,8 @@ if os.path.exists(workflow):
            if "env" in s and s.get("name") in JOB_ENV} == JOB_ENV,
           {s.get("name"): s.get("env") for s in job_steps if "env" in s})
     check("with no other step carrying an env block this rule would not read",
-          {s.get("name") for s in job_steps if "env" in s} == set(JOB_ENV) | {JOB_STEPS[5]},
+          {s.get("name") for s in job_steps if "env" in s}
+          == set(JOB_ENV) | {"Branch scope", "Commit signatures"},
           # `or "<unnamed>"` for the same reason as the other four sites: an unnamed step carrying an
           # `env:` block puts None in this set, and `sorted()` cannot order it against str — so the
           # rule that exists to notice an unpinned env would crash instead of reporting it.
@@ -3637,6 +3952,9 @@ if os.path.exists(workflow):
         "Branch scope": ['if [ "${CROSS}" = "true" ]; then', "else", "fi", "while :; do",
                          'if [ "$code" -ne N ]; then exit "$code"; fi',
                          'if [ "$attempt" -ge N ]; then', "fi", "done"],
+        # The same retry loop without the fork branch: the API serves a fork PR's commits directly.
+        "Commit signatures": ["while :; do", 'if [ "$code" -ne N ]; then exit "$code"; fi',
+                              'if [ "$attempt" -ge N ]; then', "fi", "done"],
     }
 
     def control_flow(step):
@@ -3975,15 +4293,34 @@ print("\nEvery file a check reads can select that check")
 NOT_INPUTS = {
     "tests/test_pr_gate.py": {
         "datasets/sfdmu": "a path built inside a throwaway repo, not read from this one",
+        ".git/config": "the config of a throwaway repo standing in for REPO_ROOT (todo 237)",
+        # Exists only where the checkout uses per-worktree config (actions/checkout does), which is why
+        # this passed locally and failed in CI until it was declared.
+        ".git/config.worktree": "the per-worktree config of the same throwaway repo (todo 237)",
     },
     "tests/test_skill_manifest_audit.py": {
         # .agents/artifacts is gitignored, so it can never appear in a PR diff — nothing
         # there is selectable, which is the very asymmetry this suite exists to pin.
         ".agents/artifacts": "gitignored: cannot appear in a diff, so cannot select anything",
-        ".agents/artifacts/integration-staging/pmos-integration.md": "gitignored",
+        ".agents/artifacts/topics/integration-staging/pmos-integration.md": "gitignored",
+        # The discovery checks (issue #593) build throwaway clones in a temp dir. Their hint
+        # resolves beside REPO only on a workstation laid out that way, which is why it
+        # surfaced locally and would not in CI.
+        "../rlm-base-dev": "a local_path_hint resolved inside a throwaway temp tree",
+        ".claude/skills": "a skill surface created inside a throwaway clone",
+        ".cursor/skills": "a skill surface created inside a throwaway clone",
+    },
+    "tests/test_claude_hooks.py": {
+        # Rule 4's fixture clone (a temp `.agents/artifacts` with its own `.git`). They exist in
+        # this repo only in a full clone (CI), not in a worktree, whose `.git` is a file.
+        ".git/config": "a path inside the fixture clone of the private tree, never this repo's",
+        ".git/hooks": "a path inside the fixture clone of the private tree, never this repo's",
     },
     "tests/test_fix_scratch_identity.py": {
         ".sf/orgs": "runtime org state, gitignored — not a repo input",
+    },
+    "tests/test_dockerignore.py": {
+        ".gitattributes": "a tracked path .dockerignore may drop, named as a prefix — never read",
     },
     "tests/build_harness/test_tui_runner.py": {
         "orgs/ent.json": "a value in a stubbed load_cci dict, with runner.ROOT pointed at "
@@ -3994,6 +4331,10 @@ NOT_INPUTS = {
     },
     "tests/test_repo_paths.py": {
         ".gitignore": "a file written inside a throwaway synthetic repo, not read from this one",
+    },
+    "tests/test_rlm_stamp_commit.py": {
+        "sfdx-project.json": "the file the task writes into its own temp deploy dir; the suite "
+                             "reads it from there, never this repo's",
     },
 }
 
@@ -4016,6 +4357,13 @@ def root_anchored(node):
         segs.insert(0, node.right.value)
         node = node.left
     return tuple(segs) if isinstance(node, ast.Name) and node.id in ROOT_NAMES else ()
+
+
+# Root-level files as git sees them, so a slash-free name counts as a read only when it is
+# tracked. `is_file()` read the working tree instead, and in a git worktree `.git` is a *file*:
+# `doc_build_steps` naming it in a skip-list became a claimed read that no trigger could select,
+# failing this suite from every worktree while passing in CI, where `.git` is a directory.
+ROOT_FILES = {p for p in git(REPO, "ls-files", "-z").stdout.split("\0") if p and "/" not in p}
 
 
 def named_paths(py_file, joins_only=False):
@@ -4055,13 +4403,11 @@ def named_paths(py_file, joins_only=False):
             # comment once offered as an example, is not collected and cannot be. Naming the dead
             # half was worse than omitting it: it described a capability the function does not have.
             #
-            # Shape-gated *before* touching the filesystem: every docstring in the file is a string
-            # constant too, and `Path.exists()` on one raises `OSError: File name too long` rather
-            # than returning False. The 64-char bound is load-bearing for that reason, not tidiness.
-            # `.exists()` reads the working tree, so an untracked root file would be enumerated here
-            # and not in CI; nothing names one today, and `git ls-files` is the fix if that changes.
+            # Shape-gated first because every docstring in the file is a string constant too. The
+            # test is membership in ROOT_FILES (tracked files), not the working tree, so a local
+            # checkout and CI enumerate the same reads.
             elif id(node) not in segments and re.fullmatch(r"[\w.\-]{1,64}", node.value):
-                if (pathlib.Path(REPO) / node.value).is_file():
+                if node.value in ROOT_FILES:
                     found.add(node.value)
         elif isinstance(node, ast.BinOp):
             # repo_root / "tui-cci" — a single root-level segment carries no slash to
@@ -4084,7 +4430,7 @@ def named_paths(py_file, joins_only=False):
     # A lone root-level segment counts only when it names a file. `ROOT / "scripts"` is a
     # directory on its way to a longer path, not something a suite reads.
     return {p for p in found
-            if "/" in p or os.path.isfile(os.path.join(REPO, p))}
+            if "/" in p or p in ROOT_FILES}
 
 
 def check_sources(spec):
@@ -4118,6 +4464,21 @@ def check_sources(spec):
     return sources
 
 
+def exists_exact(rel):
+    """os.path.exists with case-exact names. On a case-insensitive filesystem (macOS by
+    default) `.GIT/config`, a fixture in test_claude_hooks.py, resolves to the real
+    `.git/config`; CI's filesystem says it does not exist, so must this check."""
+    here = REPO
+    for part in os.path.normpath(rel).split(os.sep):
+        try:
+            if part not in os.listdir(here):
+                return False
+        except (NotADirectoryError, FileNotFoundError):
+            return False
+        here = os.path.join(here, part)
+    return True
+
+
 def as_change(rel):
     """A directory named as an input stands for a change underneath it."""
     return rel + "/probe" if os.path.isdir(os.path.join(REPO, rel)) else rel
@@ -4136,7 +4497,7 @@ for spec in pr_gate.CHECKS:
         # a read written any other way.
         for rel in sorted(named_paths(os.path.join(REPO, src), joins_only=(src == SELF))):
             inspected += 1
-            if rel in declared or not os.path.exists(os.path.join(REPO, rel)):
+            if rel in declared or not exists_exact(rel):
                 continue
             if not pr_gate.selects(spec, [as_change(rel)]):
                 unselected_reads.append(f"{spec['name']} reads {rel} ({src}) but is not "
@@ -4213,8 +4574,8 @@ tooling_check = check_named("agent_tooling")
 check("the agent_tooling check still exists under that name", tooling_check is not None)
 check("the required-file list is non-trivial", len(required) > 8, len(required))
 # `check_named` returns None rather than raising, but the line after each call used to dereference it
-# anyway — `selects(None, …)` subscripts None and aborts the suite one check *after* reporting the
-# finding, which discards every later check including the count invariant. A missing check now reads as
+# anyway — `selects(None, …)` subscripted None and aborted the suite one check *after* reporting the
+# finding, which discarded every later check including the count invariant. A missing check now reads as
 # "nothing selects it", so the finding is reported twice and the run continues.
 missed_required = ([r for r in required if not pr_gate.selects(tooling_check, [r])]
                    if tooling_check else list(required))
@@ -4445,23 +4806,123 @@ for node in ast.walk(gate_tree):
 # *variables* a read is allowed to name, which works for `os.environ["X"]` and not at all for
 # `os.environ.copy()` — a read with no literal in it, whose harvested set is empty, so the only way to
 # permit it would be to delete the rule. `ENV_SPELLINGS_OK` allows an exact expression instead.
-ENV_SPELLINGS_OK = set()
-unallowed = []
-for node in env_nodes:
-    if isinstance(node, ast.alias):
-        unallowed.append(f"line ?: from os import {node.name}")
-        continue
-    segment = ast.get_source_segment(gate_src, node) or ""
-    named = {c.value for c in ast.walk(node)
-             if isinstance(c, ast.Constant) and isinstance(c.value, str)}
-    if segment in ENV_SPELLINGS_OK or (named and not (named - ENV_READS_OK)):
-        continue
-    unallowed.append(f"line {node.lineno}: {segment or ast.dump(node)[:60]}")
+# Keyed by the whole expression, mapped to the one top-level function allowed to spell it: an exact
+# expression such as `os.environ.items()` is just as able to read `CI` anywhere else.
+# Both hatches read the *whole* expression the reference sits in (`os.environ.items()`, `os.environ.get(
+# "X")`), not the bare `os.environ` node: matched on that node, neither could ever fire, since its text
+# is always `os.environ` and it holds no literal.
+ENV_SPELLINGS_OK = {
+    # check_env() hands each check this environment minus git's repository-locating variables. It only
+    # removes, and CI exports none of them, so what a check sees can differ locally only by lacking a
+    # variable that would have aimed its fixtures at this repository.
+    "os.environ.items()": "check_env",
+}
+
+
+def unallowed_env_reads(tree, src, nodes):
+    owner_of, parent_of = {}, {}
+    for fn in tree.body:
+        if isinstance(fn, ast.FunctionDef):
+            for inner in ast.walk(fn):
+                owner_of[id(inner)] = fn.name
+    for outer in ast.walk(tree):
+        for child in ast.iter_child_nodes(outer):
+            parent_of[id(child)] = outer
+    refused = []
+    for node in nodes:
+        if isinstance(node, ast.alias):
+            refused.append(f"line ?: from os import {node.name}")
+            continue
+        top = node
+        while True:
+            up = parent_of.get(id(top))
+            if (isinstance(up, (ast.Attribute, ast.Subscript)) and up.value is top) or (
+                    isinstance(up, ast.Call) and up.func is top):
+                top = up
+            else:
+                break
+        segment = ast.get_source_segment(src, top) or ""
+        named = {c.value for c in ast.walk(top)
+                 if isinstance(c, ast.Constant) and isinstance(c.value, str)}
+        owner = owner_of.get(id(node))
+        if owner is not None and ENV_SPELLINGS_OK.get(segment) == owner:
+            continue
+        if named and not (named - ENV_READS_OK):
+            continue
+        refused.append(f"line {node.lineno}: {segment or ast.dump(node)[:60]}")
+    return refused
+
+
+unallowed = unallowed_env_reads(gate_tree, gate_src, env_nodes)
+_moved = "def check_env():\n    return 1\ndef elsewhere():\n    return os.environ.items()\n"
+_moved_tree = ast.parse(_moved)
+check("an allowed environment spelling is refused outside the function it is declared for",
+      unallowed_env_reads(_moved_tree, _moved,
+                          [n for n in ast.walk(_moved_tree)
+                           if isinstance(n, ast.Attribute) and n.attr in ENV_ATTRS]) != [])
 check("the gate reads no environment variable under any spelling — attribute, bare name, or `from os "
       "import environ` — so it cannot behave one way locally and another in Actions (allow one by "
       "naming the variable in ENV_READS_OK, or the expression in ENV_SPELLINGS_OK when it names no "
       "variable, and only with a reason a CI-only behaviour change is acceptable)",
       not unallowed, sorted(unallowed))
+
+# The rule above reads pr_gate.py's own source, so a sibling module it imports is a way around it:
+# `import gate_python` reaches $RLM_GATE_PYTHON without an `environ` node here. Every such import is
+# declared, with the one function allowed to make it and the reason the behaviour it steers is
+# acceptable — the same bargain ENV_READS_OK asks for, made visible instead of inherited.
+SIBLING_IMPORTS_OK = {
+    # $RLM_GATE_PYTHON picks the interpreter the gate re-runs under, and only when this interpreter
+    # lacks a selected check's dependency. CI installs the selection's deps, so it never gets here,
+    # and the verdicts still come from the same checks run against the same tree.
+    "gate_python": "reexec_under_gate_interpreter",
+}
+siblings = {path.stem for path in pathlib.Path(os.path.join(REPO, "scripts", "ai")).glob("*.py")}
+
+
+def sibling_imports_in(tree):
+    """(module, enclosing top-level function or '<module>', line) for each import of a sibling.
+
+    Every spelling, as the env rule above learned to: the import statements, and the dynamic
+    `importlib.import_module("x")` / `__import__("x")` with the name as a literal.
+    """
+    owner_of = {}
+    for fn in tree.body:
+        if isinstance(fn, ast.FunctionDef):
+            for inner in ast.walk(fn):
+                owner_of[id(inner)] = fn.name
+    found = []
+    for node in ast.walk(tree):
+        names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                 else [node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+        if (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and (getattr(node.func, "attr", None) == "import_module"
+                     or getattr(node.func, "id", None) in ("__import__", "import_module"))):
+            names = [node.args[0].value]
+        found += [(name, owner_of.get(id(node), "<module>"), node.lineno)
+                  for name in names if name.split(".")[0] in siblings]
+    return found
+
+
+sibling_imports = sibling_imports_in(gate_tree)
+# Positive controls: an undeclared sibling import, and the declared one moved to module level.
+check("that rule can actually see a sibling import, at module level or inside a function",
+      [n for n, *_ in sibling_imports_in(ast.parse("import check_branch_scope\n"
+                                                   "def f():\n    from gate_python import resolve\n"))]
+      == ["check_branch_scope", "gate_python"])
+check("and a dynamic import of a sibling is seen too, under either spelling",
+      [n for n, *_ in sibling_imports_in(ast.parse(
+          "import importlib\ndef f():\n    importlib.import_module('check_branch_scope')\n"
+          "def g():\n    __import__('gate_python')\n"))] == ["check_branch_scope", "gate_python"])
+check("and a declared module imported outside its declared function is refused",
+      not all(SIBLING_IMPORTS_OK.get(n) == o
+              for n, o, _ in sibling_imports_in(ast.parse("import gate_python\n"))))
+check("pr_gate.py imports a sibling script only where SIBLING_IMPORTS_OK declares it, so an environment "
+      "read it inherits that way is named here with a reason, like one made directly",
+      all(SIBLING_IMPORTS_OK.get(n) == owner for n, owner, _ in sibling_imports), sibling_imports)
+check("and the declared gate_python import is still where the map says, so the map cannot go stale",
+      ("gate_python", "reexec_under_gate_interpreter") in {(n, o) for n, o, _ in sibling_imports},
+      sibling_imports)
 
 # `sys.argv` is the other input that differs between the two populations, and it differs for free: the
 # workflow invokes `python scripts/ai/pr_gate.py`, every fixture here imports the module. So
@@ -4486,6 +4947,51 @@ abs_literals = sorted({node.value for node in ast.walk(gate_tree)
 check("and contains no absolute-path literal, the remaining way to ask 'am I on a hosted runner' "
       "without reading a variable — every path the gate uses is derived from __file__",
       not abs_literals, abs_literals)
+
+# The LWC Jest check (lwc_jest). CI runs `npm ci` only when `--needs-node` says a selected check
+# needs Node, so the selection and the dependency probe are what keep it honest: selected for any
+# component directory, and MISSING-DEP — a failure — when Node packages are absent.
+_jest = next((c for c in pr_gate.CHECKS if c["name"] == "lwc_jest"), None)
+check("lwc_jest exists and gates", _jest is not None and _jest["gating"] is True)
+check("it is selected by a change under any `lwc` directory: a bundle, force-app, a nested layout, "
+      "and a bundle that no longer exists on disk (a deletion)",
+      _jest is not None and all(pr_gate.selects(_jest, [f]) for f in (
+          "unpackaged/post_utils/lwc/rlmDecisionTableManager/x.js",
+          "force-app/main/default/lwc/x/x.js",
+          "unpackaged/post_new/main/default/lwc/y/y.js",
+          "unpackaged/post_deleted_bundle/lwc/z/z.js")))
+check("and by sfdx-project.json, whose package directories decide how `c/` imports resolve",
+      _jest is not None and pr_gate.selects(_jest, ["sfdx-project.json"]))
+check("and not by an unrelated change, nor by a file merely named lwc",
+      _jest is not None and not pr_gate.selects(_jest, ["tasks/rlm_x.py"])
+      and not pr_gate.selects(_jest, ["docs/lwc"]))
+_absent = dict(_jest or {}, node_deps=["node_modules/.bin/no-such-binary-for-this-test"])
+check("a missing Node package is reported missing, so the gate fails rather than skips",
+      any("no-such-binary" in m for m in pr_gate.missing_deps(_absent)), pr_gate.missing_deps(_absent))
+_needs = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "ai", "pr_gate.py"), "--needs-node",
+                         "--changed-files-from", "/dev/stdin"], input="unpackaged/post_utils/lwc/a/a.js\n",
+                        capture_output=True, text=True, cwd=REPO)
+_no_needs = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "ai", "pr_gate.py"), "--needs-node",
+                            "--changed-files-from", "/dev/stdin"], input="tasks/rlm_x.py\n",
+                           capture_output=True, text=True, cwd=REPO)
+_spec = importlib.util.spec_from_file_location(
+    "_run_lwc_jest", os.path.join(REPO, "scripts", "ai", "run_lwc_jest.py"))
+_wrapper = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_wrapper)
+_ok = {"numPassedTests": 13, "numTotalTests": 13, "numTotalTestSuites": 1, "success": True}
+check("the Jest wrapper passes a clean report", _wrapper.verdict(_ok, 0)[0] == 0, _wrapper.verdict(_ok, 0))
+check("and fails one where every test was skipped, which Jest itself calls a success",
+      _wrapper.verdict({"numPassedTests": 0, "numPendingTests": 13, "numTotalTests": 13, "success": True}, 0)[0] == 1)
+check("and one with a single skipped or todo test among passes",
+      _wrapper.verdict(dict(_ok, numTodoTests=1), 0)[0] == 1
+      and _wrapper.verdict(dict(_ok, numPendingTests=1), 0)[0] == 1)
+check("and one with a failure, a failed suite, a non-zero Jest exit, or success false",
+      all(_wrapper.verdict(r, c)[0] == 1 for r, c in (
+          (dict(_ok, numFailedTests=1), 0), (dict(_ok, numFailedTestSuites=1), 0),
+          (_ok, 1), (dict(_ok, success=False), 0))))
+check("--needs-node answers true for an LWC change and false otherwise, which is what CI's `npm ci` keys on",
+      (_needs.stdout.strip(), _no_needs.stdout.strip()) == ("true", "false"),
+      (_needs.stdout, _needs.stderr[-300:], _no_needs.stdout))
 
 # The other way a verdict disappears between producing it and reporting it: exempt one check by name.
 # `if check["name"] != "pr_gate_suite": failures.append(...)` still prints `[FAIL] pr_gate_suite` — the
@@ -4601,19 +5107,29 @@ def probe_path(trig, ext=".md"):
     return trig.rstrip("/") + "/probe_reaches_verdict" + ext if trig.endswith("/") else trig
 
 
-def gate_verdict_all(runner_code, only=None, checks=None):
+def gate_verdict_all(runner_code, only=None, checks=None, config_note=None):
     """Run `main()` with every selected runner returning `runner_code`, and report the exit code.
 
     Distinct from `gate_verdict` above, which fails one runner at a time to make the exit code an
     assertion about a single check's *booking*. This asks the other question — what the gate's exit code
     means — which needs the outcome uniform. `only` narrows the selection; `checks` replaces it outright,
-    for a synthetic check no live `CHECKS` entry can stand in for.
+    for a synthetic check no live `CHECKS` entry can stand in for. `config_note` has each runner file
+    a non-failing config note, as `run()` does for another worktree's `[branch]` section.
     """
     buf = io.StringIO()
     keep = [c for c in (checks if checks is not None else pr_gate.CHECKS) if only is None or only(c)]
     try:
-        pr_gate.run = lambda cmd: (runner_code, f"stub exit {runner_code}", 0.1)
+        def stub_run(cmd):
+            if config_note:
+                pr_gate.CONFIG_NOTES.append(config_note)
+            return runner_code, f"stub exit {runner_code}", 0.1
+        pr_gate.run = stub_run
         pr_gate.run_sequence = lambda cmds: (runner_code, f"stub exit {runner_code}", 0.1)
+        # The drift check reads `git status` on the generated CCI references for its verdict. Left
+        # real, it made "a clean run is still exit 0" fail whenever those files were dirty in the
+        # working tree, e.g. mid-edit before a regeneration is committed: an outcome the stubbed
+        # runners don't control. Stubbed clean, so every check's verdict is `runner_code`'s.
+        pr_gate.git = lambda args, what: ""
         pr_gate.missing_deps = lambda check: []
         pr_gate.unlisted_suites = lambda: []
         pr_gate.CHECKS = keep
@@ -4623,7 +5139,7 @@ def gate_verdict_all(runner_code, only=None, checks=None):
         with redirect_stdout(buf):
             rc = pr_gate.main()
     finally:
-        pr_gate.run, pr_gate.run_sequence = real_run, real_seq
+        pr_gate.run, pr_gate.run_sequence, pr_gate.git = real_run, real_seq, real_git
         pr_gate.changed_files, sys.argv = real_changed, real_argv
         pr_gate.missing_deps, pr_gate.unlisted_suites = real_deps, real_unlisted
         pr_gate.CHECKS = real_checks
@@ -4722,7 +5238,7 @@ for spec in pr_gate.CHECKS:
 check("and each trigger on its own selects the check that watches it, so no single tree or extension "
       "can be excluded between the changed-file list and the selected list",
       not unselecting, unselecting[:6])
-# The same list under the base spelling CI actually passes. `--base origin/264` is what the workflow
+# The same list under the base spelling CI actually passes. `--base origin/<base>` is what the workflow
 # runs and `--base HEAD` is what every fixture here runs, so a predicate on the *value* of `--base`
 # separates the two populations exactly the way an environment variable would.
 buf = io.StringIO()
@@ -4730,7 +5246,7 @@ try:
     pr_gate.run = lambda cmd: (0, "", 0.0)
     pr_gate.run_sequence = lambda cmds: (0, "", 0.0)
     pr_gate.changed_files = lambda base: list(every_tree)
-    sys.argv = ["pr_gate.py", "--base", "origin/264"]
+    sys.argv = ["pr_gate.py", "--base", "origin/main"]
     with redirect_stdout(buf):
         pr_gate.main()
 finally:
@@ -4758,16 +5274,51 @@ def fingerprint(text):
 
 VERDICT_REGIONS = {
     # region: (fingerprint, what it decides)
-    "run()": ("0085e7acf27b", "the exit code, stdout and duration of one command"),
+    # Repinned for todo 237: a check that leaves the repository's .git/config changed now fails (code
+    # raised to at least 1, with a message). The comparison is a local file read, the same on every host.
+    # Repinned when another worktree's `[branch "X"]` section became a note rather than a failure, and
+    # again when run() began decoding a check's output with errors="replace": a non-UTF-8 byte raised
+    # UnicodeDecodeError, a traceback whose exit 1 read as a verdict. What decides whether a config
+    # change fails now lives in the config guard, pinned below. Repinned again when run() began
+    # spawning checks with `env=check_env()`: git's repository-locating variables are removed so a
+    # fixture cannot reach this repository. It only removes, the same list on every host.
+    "run()": ("29836ab7bb5a", "the exit code, stdout and duration of one command"),
+    # Pinned when the excuse for `[branch]` bookkeeping entries moved here from a one-line byte
+    # comparison in run(): about sixty lines that call git now decide whether a config change fails.
+    # It reads git's own answers (config --list, for-each-ref), the same on every host.
+    "the config guard": ("e8ab35427705", "whether a check's config change fails it"),
     "run_sequence()": ("00747f44b21e", "the first non-zero code across a sequence"),
+    # The environment every check runs in, and the variable list it strips. Pinned with run() because
+    # a hosted-runner-only predicate here changes every check's inputs while run() reads unchanged, and
+    # the env rule allows `os.environ.items()` in this function.
+    "check_env()": ("cb715cb2c533", "the environment every check runs in"),
     # Repinned in the wave that split tool errors out of failures: a runner returning 2 was booked as a
     # FAIL and exited 1, publishing a code verdict on a check that produced none. This rule is what
     # made that a deliberate edit rather than a quiet one, which is exactly its purpose.
-    "the booking loop and main()'s return": ("a88508e61f7f", "which verdicts reach the exit code"),
+    # Repinned when the script entry point became `main(reexec=True)`: run by path, the gate re-runs
+    # itself under the gate interpreter when this one lacks a selected check's dependency. The booking
+    # loop and every return are untouched; CI installs the selection's deps, so it never re-runs.
+    # Repinned when the loop began clearing, and main() printing, run()'s non-failing config notes.
+    # The bookings and every return are untouched.
+    # Repinned for todo 264: one unconditional print after the summary, naming the two per-PR checks
+    # that run only in CI. Display only; the bookings and every return are untouched.
+    "the booking loop and main()'s return": ("a5c6e19360ac", "which verdicts reach the exit code"),
 }
 observed = {
     "run()": fingerprint(body_of(gate_src, "def run(", "the command runner")),
     "run_sequence()": fingerprint(body_of(gate_src, "def run_sequence(", "the sequence runner")),
+    "check_env()": fingerprint(body_of(gate_src, "def check_env(", "the check environment")
+                               + repr(sorted(pr_gate.GIT_LOCATING_ENV))
+                               + repr(pr_gate.GIT_CONFIG_INJECTION_PREFIXES)),
+    # One bounded span, from where the config files are found to the CHECKS table, rather than
+    # body_of() per function: body_of() runs to the next top-level
+    # `def`, which left the key allowlist, branch_of() and without() unpinned while folding the whole
+    # CHECKS table after config_change_note() into the pin.
+    "the config guard": fingerprint(
+        span_of(gate_src, "\ndef repo_config_paths(", "\n# name, command, path prefixes",
+                "the config guard")
+        + body_of(gate_src, "def config_drift(", "the config note filer")
+        + body_of(gate_src, "def git(", "the git runner")),
     "the booking loop and main()'s return":
         fingerprint(gate_src.split("results, failures, advisory_failures")[-1]),
 }
@@ -4776,6 +5327,83 @@ for region, (pinned, decides) in VERDICT_REGIONS.items():
           f"hosted runner (a tool-cache path, a mounted volume) is invisible to every behavioural "
           f"fixture here, so this region changes only by updating VERDICT_REGIONS deliberately",
           observed[region] == pinned, f"observed {observed[region]}, pinned {pinned}")
+
+print("\nRe-running under the gate interpreter")
+# Run by path, the gate replaces itself with the gate interpreter when this one lacks a selected
+# check's dependency. Driven in-process with the resolver and os.execv stubbed, so nothing execs.
+import gate_python  # noqa: E402
+
+FAKE_CHECK = {"name": "fake", "deps": ["cumulusci"], "gating": True}
+# Not a repo path: a stand-in interpreter that is never run, spelled without a literal path.
+FAKE_GATE = os.path.join(os.sep, "x", ".venv", "bin", "python")
+
+
+def reexec_outcome(missing, problems_result, here=None, exec_error=None):
+    """(exec argv or None, printed text, whether the resolver was consulted) for one scenario."""
+    calls, consulted = [], []
+    saved = (pr_gate.missing_deps, gate_python.problems, os.execv, sys.executable)
+    buf = io.StringIO()
+    try:
+        pr_gate.missing_deps = lambda check: list(missing)
+        gate_python.problems = lambda start: consulted.append(start) or problems_result
+        def fake_execv(path, argv):
+            if exec_error:
+                raise exec_error
+            calls.append(argv)
+        os.execv = fake_execv
+        if here:
+            sys.executable = here
+        with redirect_stdout(buf):
+            pr_gate.reexec_under_gate_interpreter([FAKE_CHECK], ["--base", "origin/main"])
+    finally:
+        pr_gate.missing_deps, gate_python.problems, os.execv, sys.executable = saved
+    return (calls[0] if calls else None), buf.getvalue(), bool(consulted)
+
+
+argv, out, consulted = reexec_outcome([], (pathlib.Path(FAKE_GATE), []))
+check("nothing missing: no re-run, and the resolver is not even consulted",
+      argv is None and not consulted, (argv, consulted))
+argv, out, _ = reexec_outcome(["cumulusci"], (pathlib.Path(FAKE_GATE), ["lacks: cumulusci"]))
+check("a dependency missing and the gate interpreter unusable: no re-run, and the reason is printed "
+      "so the MISSING-DEP that follows is explained", argv is None and "lacks: cumulusci" in out, out)
+argv, out, _ = reexec_outcome(["cumulusci"], (pathlib.Path(FAKE_GATE), []))
+check("a dependency missing and a usable gate interpreter elsewhere: re-run under it with the same "
+      "arguments, marked --no-reexec so the re-run can never loop",
+      argv == [FAKE_GATE, os.path.abspath(pr_gate.__file__), "--base", "origin/main",
+               "--no-reexec"], argv)
+argv, out, _ = reexec_outcome(["cumulusci"], (pathlib.Path(FAKE_GATE), []),
+                              here=FAKE_GATE)
+check("already the gate interpreter: no re-run (its own probe decides what's missing)", argv is None, argv)
+try:
+    argv, out, _ = reexec_outcome(["cumulusci"], (pathlib.Path(FAKE_GATE), []),
+                                  exec_error=PermissionError(13, "denied"))
+    exec_escaped = None
+except OSError as exc:
+    argv, out, exec_escaped = None, "", exc
+check("an interpreter that can't be exec'd (gone or not executable since the probe) is a note and an "
+      "in-process run, never a traceback whose exit 1 reads as a verdict",
+      exec_escaped is None and "could not start" in out, (exec_escaped, out))
+
+# A selected check with a missing dependency is exactly the case that would re-run from the script;
+# in-process it must book MISSING-DEP instead of replacing the test runner.
+prior = (pr_gate.reexec_under_gate_interpreter, pr_gate.CHECKS, pr_gate.missing_deps)
+reran = []
+try:
+    pr_gate.reexec_under_gate_interpreter = lambda *a: reran.append(a)
+    pr_gate.CHECKS = [dict(FAKE_CHECK, triggers=["README.md"], cmd=[])]
+    pr_gate.missing_deps = lambda check: ["cumulusci"]
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
+        fh.write("README.md\n")
+    code, out = main_with(["--changed-files-from", fh.name])
+    os.unlink(fh.name)
+finally:
+    pr_gate.reexec_under_gate_interpreter, pr_gate.CHECKS, pr_gate.missing_deps = prior
+check("main() driven in-process never re-runs, even with a selected dependency missing: only the "
+      "script entry point passes reexec=True", not reran and "MISSING-DEP" in out and code == 1,
+      (reran, code, out[-300:]))
+check("the script entry point is the only caller that asks for a re-run",
+      re.search(r'if __name__ == "__main__":\s*\n\s*sys\.exit\(main\(reexec=True\)\)', gate_src) is not None
+      and gate_src.count("reexec=True") == 1)
 
 print("\nCommand-line contract")
 code, out = run_gate("--list")
@@ -4997,7 +5625,7 @@ check("git() dies on a non-zero exit rather than returning empty stdout as an an
 
 # Behavioural, per spawn failure that is not FileNotFoundError: a git present on PATH but not
 # executable raises PermissionError, also an OSError, and used to escape as a traceback.
-for label, thunk in (("changed_files", lambda: pr_gate.changed_files("origin/264")),
+for label, thunk in (("changed_files", lambda: pr_gate.changed_files("origin/main")),
                      ("the drift check", pr_gate.run_cci_reference_drift)):
     prior_spawn, prior_run = subprocess.run, pr_gate.run
     try:
@@ -5047,6 +5675,523 @@ check("an unspawnable command is a tool error (exit 2), not a traceback",
 check("a timeout stays a check failure, since a hanging check is the change's own doing",
       re.search(r'except subprocess\.TimeoutExpired:.*?return 1,', source, re.S) is not None)
 
+# todo 237: a check that rewrites the repository's .git/config fails. Exercised on a throwaway repo
+# standing in for REPO_ROOT, with a positive control.
+config_root = tempfile.mkdtemp()
+prior_root = pr_gate.REPO_ROOT
+try:
+    git(config_root, "init", "-q", "-b", "base")
+    pr_gate.REPO_ROOT = config_root
+    quiet, _, _ = pr_gate.run([sys.executable, "-c", "pass"])
+    append = ("import sys; open(sys.argv[1], 'a').write('[user]\\n\\tname = test\\n')")
+    wrote, wrote_out, _ = pr_gate.run([sys.executable, "-c", append,
+                                       os.path.join(config_root, ".git", "config")])
+    # extensions.worktreeConfig makes a per-worktree file live; creating it is a change too.
+    per_wt, _, _ = pr_gate.run([sys.executable, "-c", append,
+                                os.path.join(config_root, ".git", "config.worktree")])
+finally:
+    pr_gate.REPO_ROOT = prior_root
+    shutil.rmtree(config_root, ignore_errors=True)
+check("a check that leaves .git/config alone passes", quiet == 0, quiet)
+check("a check that creates the per-worktree config.worktree fails too", per_wt == 1, per_wt)
+check("a check that writes to the repository's .git/config fails, and shows the change",
+      wrote == 1 and "config" in wrote_out and "+\tname = test" in wrote_out,
+      (wrote, wrote_out[-300:]))
+# A linked worktree's .git is a file, and its git commands write the main repository's config:
+# the guard follows gitdir and commondir there rather than going quiet.
+wt_root = tempfile.mkdtemp()
+prior_root = pr_gate.REPO_ROOT
+try:
+    main_repo, linked = os.path.join(wt_root, "main"), os.path.join(wt_root, "linked")
+    os.mkdir(main_repo)
+    git(main_repo, "init", "-q", "-b", "base")
+    git(main_repo, "-c", "user.email=t@example.com", "-c", "user.name=t",
+        "commit", "-q", "--allow-empty", "-m", "seed")
+    git(main_repo, "worktree", "add", "-q", linked)
+    pr_gate.REPO_ROOT = linked
+    found = pr_gate.repo_config_paths()
+    linked_gitdir = git(linked, "rev-parse", "--absolute-git-dir").stdout.strip()
+finally:
+    pr_gate.REPO_ROOT = prior_root
+    shutil.rmtree(wt_root, ignore_errors=True)
+check("in a linked worktree the guard watches the main repository's config and its own "
+      "config.worktree",
+      [os.path.realpath(f) for f in found]
+      == [os.path.realpath(os.path.join(main_repo, ".git", "config")),
+          os.path.realpath(os.path.join(linked_gitdir, "config.worktree"))], found)
+
+# The guard above notices a leak after it happened; it cannot un-commit one. The cause is a check
+# inheriting GIT_DIR (from a hook, or a caller that exported it), which aims a fixture's `git init`,
+# `git config` and `git commit` at this repository. Reproduced on test_check_permission_set_
+# dependencies.py, whose fixture wrote `user.*` and `core.bare=true` into the real config and
+# committed onto the session branch. `run()` now strips the variables at spawn; the fixture below is
+# that suite's, run with GIT_DIR naming a stand-in for the real repository, with a positive control
+# proving the same fixture does leak when the environment is inherited.
+LEAKY_FIXTURE = (
+    "import os, shutil, subprocess, tempfile\n"
+    "d = tempfile.mkdtemp()\n"
+    "for a in (['init', '-q'], ['config', 'user.email', 'leak@example.com'],\n"
+    "          ['config', 'user.name', 'leak']):\n"
+    "    subprocess.run(['git', *a], cwd=d)\n"
+    "open(os.path.join(d, 'f.txt'), 'w').write('x')\n"
+    "subprocess.run(['git', 'add', '.'], cwd=d)\n"
+    "subprocess.run(['git', 'commit', '-qm', 'leaked'], cwd=d)\n"
+    "shutil.rmtree(d, ignore_errors=True)\n")
+
+
+def stand_in_repo():
+    """A throwaway repository with one commit, standing in for the real one."""
+    root = tempfile.mkdtemp()
+    git(root, "init", "-q", "-b", "session")
+    git(root, "-c", "user.email=t@example.com", "-c", "user.name=t",
+        "commit", "-q", "--allow-empty", "-m", "seed")
+    return root
+
+
+def repo_state(root):
+    """Config bytes and HEAD, read with no inherited GIT_DIR so they describe `root` itself."""
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True,
+                          env=pr_gate.check_env()).stdout.strip()
+    return pathlib.Path(root, ".git", "config").read_bytes(), head
+
+
+prior_root, prior_git_dir = pr_gate.REPO_ROOT, os.environ.get("GIT_DIR")
+control_root, guarded_root = stand_in_repo(), stand_in_repo()
+try:
+    control_before, guarded_before = repo_state(control_root), repo_state(guarded_root)
+    os.environ["GIT_DIR"] = os.path.join(control_root, ".git")
+    subprocess.run([sys.executable, "-c", LEAKY_FIXTURE], capture_output=True)
+    os.environ["GIT_DIR"] = os.path.join(guarded_root, ".git")
+    pr_gate.REPO_ROOT = guarded_root
+    leak_code, leak_out, _ = pr_gate.run([sys.executable, "-c", LEAKY_FIXTURE])
+finally:
+    pr_gate.REPO_ROOT = prior_root
+    if prior_git_dir is None:
+        os.environ.pop("GIT_DIR", None)
+    else:
+        os.environ["GIT_DIR"] = prior_git_dir
+control_after, guarded_after = repo_state(control_root), repo_state(guarded_root)
+shutil.rmtree(control_root, ignore_errors=True)
+shutil.rmtree(guarded_root, ignore_errors=True)
+check("control: the fixture run with an inherited GIT_DIR does write the repository's config and "
+      "commit onto its branch, so the next two checks can see a leak",
+      control_after[0] != control_before[0] and control_after[1] != control_before[1],
+      (control_before[1], control_after[1]))
+check("a check run with GIT_DIR set in the parent cannot write the real repository's config",
+      guarded_after[0] == guarded_before[0], guarded_after[0].decode(errors="replace")[-300:])
+check("nor commit onto its branch, and it passes rather than tripping the config guard",
+      guarded_after[1] == guarded_before[1] and leak_code == 0,
+      (guarded_before[1], guarded_after[1], leak_code, leak_out[-300:]))
+# Each variable, not only GIT_DIR: the list is the guarantee, so dropping one from it must fail here.
+_hostile = {v: "/nonexistent" for v in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                                        "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                                        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+                                        "GIT_NAMESPACE", "GIT_CONFIG",
+                                        "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+                                        "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")}
+# Kept on purpose: these narrow discovery or isolate the caller's own config, and cannot aim a check
+# at this repository. Stripping them would let ~/.gitconfig into fixtures and widen the walk-up.
+_kept = {v: "/kept" for v in ("GIT_CEILING_DIRECTORIES", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+                              "GIT_CONFIG_NOSYSTEM", "PR_GATE_ENV_PROBE")}
+_saved_env = dict(os.environ)
+try:
+    os.environ.update(_hostile, **_kept)
+    _scrubbed = pr_gate.check_env()
+finally:
+    os.environ.clear()
+    os.environ.update(_saved_env)
+check("check_env() drops every repository-locating and config-injecting variable",
+      not set(_hostile) & set(_scrubbed), sorted(set(_hostile) & set(_scrubbed)))
+check("and keeps the rest of the environment, including the ceiling and the caller's global/system "
+      "config isolation",
+      all(_scrubbed.get(k) == v for k, v in _kept.items()),
+      sorted(k for k in _kept if k not in _scrubbed))
+# Every worktree shares one .git/config, so another session's `git push -u` (or `git switch -c X
+# origin/X`) adds a `[branch "X"]` section mid-run and failed an innocent check twice in PR 702. Who
+# wrote a change cannot be known, so what it does decides: [branch] bookkeeping of a real local branch
+# naming a defined remote is noted; anything that alters a commit, push or merge target fails, as does
+# anything changed alongside it, and a section for a branch with no ref.
+branch_root = tempfile.mkdtemp()
+prior_root = pr_gate.REPO_ROOT
+branch_cases = {}
+try:
+    git(branch_root, "init", "-q", "-b", "base")
+    git(branch_root, "-c", "user.email=t@example.com", "-c", "user.name=t",
+        "commit", "-q", "--allow-empty", "-m", "seed")
+    git(branch_root, "remote", "add", "origin", "https://example.invalid/origin.git")
+    git(branch_root, "remote", "add", "up.stream", "https://example.invalid/upstream.git")
+    git(branch_root, "branch", "other-session/work")
+    # A real ref whose name holds U+2028: splitlines() cut it into a fabricated `preview/next`, which
+    # then excused the leaked `[branch "preview/next"]` below (Copilot, PR 705).
+    git(branch_root, "branch", "preview/next\u2028suffix")
+    branch_config = os.path.join(branch_root, ".git", "config")
+    pr_gate.REPO_ROOT = branch_root
+    with open(branch_config, "rb") as fh:
+        pristine = fh.read()
+    for label, argv in (
+            ("real", [sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write(sys.argv[2])",
+                      branch_config, '[branch "other-session/work"]\n\tremote = origin\n'
+                                     '\tmerge = refs/heads/other-session/work\n']),
+            ("ghost", [sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write(sys.argv[2])",
+                       branch_config,
+                       '[branch "preview/next"]\n\tremote = origin\n\tmerge = refs/heads/preview/next\n']),
+            ("user", [sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write(sys.argv[2])",
+                      branch_config, '[user]\n\temail = t@example.com\n']),
+            ("real+user", [sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write(sys.argv[2])",
+                           branch_config, '[branch "other-session/work"]\n\tremote = origin\n'
+                                          '[user]\n\temail = t@example.com\n']),
+            # What a leaked fixture `git branch --track X base` does: its merge names another branch,
+            # which redirects `git pull` (and `git push` under push.default=upstream), so it fails.
+            ("leaked-track", ["git", "-C", branch_root, "branch", "-q", "--track", "leaked", "base"])):
+        pr_gate.CONFIG_NOTES.clear()
+        code, out, _ = pr_gate.run(argv)
+        branch_cases[label] = (code, out, list(pr_gate.CONFIG_NOTES))
+        with open(branch_config, "wb") as fh:
+            fh.write(pristine)
+    # Removal and change count as well as addition: the section written above, edited in place to
+    # another defined remote (whose name holds a dot).
+    with open(branch_config, "a") as fh:
+        fh.write('[branch "other-session/work"]\n\tremote = origin\n')
+    pr_gate.CONFIG_NOTES.clear()
+    edit = ("import sys; p = sys.argv[1]; t = open(p).read();"
+            " open(p, 'w').write(t.replace('remote = origin', 'remote = up.stream'))")
+    branch_cases["real-edit"] = (*pr_gate.run([sys.executable, "-c", edit, branch_config])[:2],
+                                 list(pr_gate.CONFIG_NOTES))
+    with open(branch_config, "wb") as fh:
+        fh.write(pristine)
+
+    # run() keeps a tool error at 2 when the check also changed the config, keeps the diff on a
+    # timeout, and files no note for a check that changed nothing.
+    write_user = "import sys; open(sys.argv[1], 'a').write('[user]\\n\\tname = x\\n'); "
+    branch_cases["tool-error"] = pr_gate.run([sys.executable, "-c", write_user + "sys.exit(2)",
+                                              branch_config])[:2]
+    with open(branch_config, "wb") as fh:
+        fh.write(pristine)
+    prior_timeout = pr_gate.CHECK_TIMEOUT
+    pr_gate.CHECK_TIMEOUT = 3
+    try:
+        branch_cases["timeout"] = pr_gate.run([sys.executable, "-c",
+                                               write_user + "import time; time.sleep(60)",
+                                               branch_config])[:2]
+    finally:
+        pr_gate.CHECK_TIMEOUT = prior_timeout
+    with open(branch_config, "wb") as fh:
+        fh.write(pristine)
+    pr_gate.CONFIG_NOTES.clear()
+    branch_cases["quiet"] = (pr_gate.run([sys.executable, "-c", "pass"])[:2], list(pr_gate.CONFIG_NOTES))
+
+    def added(section, base=pristine):
+        """config_change_note for `section` appended to the shared config."""
+        return pr_gate.config_change_note({branch_config: base}, {branch_config: base + section})
+
+    # Keys that redirect later pushes or merges fail even for a real branch; the bookkeeping keys pass.
+    for label, text in (("pushremote", '\tpushRemote = origin\n'),
+                        ("mergeoptions", '\tmergeOptions = --strategy=ours\n'),
+                        ("url-remote", '\tremote = https://evil.example/x.git\n'),
+                        ("undefined-remote", '\tremote = nowhere\n'),
+                        ("merge-other", '\tremote = origin\n\tmerge = refs/heads/base\n'),
+                        ("rebase", '\trebase = interactive\n'),
+                        ("dot-remote", '\tremote = .\n\tmerge = refs/heads/other-session/work\n'),
+                        ("editor-notes", '\tvscode-merge-base = origin/main\n'
+                                         '\tgithub-pr-owner-number = o#r#1\n'
+                                         '\tgithub-pr-base-branch = o#r#main\n')):
+        branch_cases[label] = added(f'[branch "other-session/work"]\n{text}'.encode())
+    # The branch's state afterwards is what is judged, not only the entries that changed. A merge
+    # left from `git switch -c X origin/main` plus a remote added now makes X track main: fails. The
+    # same branch retargeted at its own name (what `push -u` then writes) passes, as does removing
+    # its tracking (`--unset-upstream`). A reordered multi-valued remote whose values include a URL
+    # fails, since git uses the last one.
+    tracked_main = pristine + b'[branch "other-session/work"]\n\tmerge = refs/heads/base\n'
+    branch_cases["stale-merge"] = pr_gate.config_change_note(
+        {branch_config: tracked_main},
+        {branch_config: tracked_main + b'[branch "other-session/work"]\n\tremote = origin\n'})
+    from_main = pristine + b'[branch "other-session/work"]\n\tremote = origin\n\tmerge = refs/heads/'
+    branch_cases["retarget-own"] = pr_gate.config_change_note(
+        {branch_config: from_main + b"base\n"}, {branch_config: from_main + b"other-session/work\n"})
+    branch_cases["unset-upstream"] = pr_gate.config_change_note(
+        {branch_config: pristine + b'[branch "other-session/work"]\n\tremote = origin\n'
+                                   b'\tmerge = refs/heads/other-session/work\n'},
+        {branch_config: pristine})
+    # A remote with a fixed refspec, left without its merge, makes `git pull` merge that branch; and a
+    # file with an include excuses nothing, since moving lines across it changes which value wins.
+    fixed = pristine + (b'[remote "pinned"]\n\turl = https://example.invalid/p.git\n'
+                        b'\tfetch = +refs/heads/base:refs/remotes/pinned/base\n'
+                        b'[branch "other-session/work"]\n\tremote = pinned\n')
+    branch_cases["merge-removed"] = pr_gate.config_change_note(
+        {branch_config: fixed + b'\tmerge = refs/heads/other-session/work\n'}, {branch_config: fixed})
+    included = pristine + b'[include]\n\tpath = elsewhere.cfg\n'
+    branch_cases["with-include"] = pr_gate.config_change_note(
+        {branch_config: included},
+        {branch_config: included + b'[branch "other-session/work"]\n\tvscode-merge-base = origin/main\n'})
+    # Reordering a repeated non-bookkeeping key changes which value git uses, beside tracking added.
+    two_push = '[branch "other-session/work"]\n\tpushRemote = {}\n\tpushRemote = {}\n'
+    branch_cases["reordered-pushremote"] = pr_gate.config_change_note(
+        {branch_config: pristine + two_push.format("evil", "origin").encode()},
+        {branch_config: pristine + two_push.format("origin", "evil").encode()
+         + b'[branch "other-session/work"]\n\tremote = origin\n'})
+    two_remotes = '[branch "other-session/work"]\n\tremote = {}\n\tremote = {}\n'
+    branch_cases["reordered-url"] = pr_gate.config_change_note(
+        {branch_config: pristine + two_remotes.format("https://evil.example/x", "origin").encode()},
+        {branch_config: pristine + two_remotes.format("origin", "https://evil.example/x").encode()})
+    # Only the entries that changed are judged: `push -u` on a branch with a description, and beside
+    # another branch's own tracking (as in every real shared config), is still bookkeeping.
+    with_description = pristine + (b'[branch "base"]\n\tremote = origin\n\tmerge = refs/heads/base\n'
+                                   b'[branch "other-session/work"]\n\tdescription = wip\n')
+    branch_cases["beside-others"] = added(b'[branch "other-session/work"]\n\tremote = origin\n'
+                                          b'\tmerge = refs/heads/other-session/work\n', with_description)
+    # A remote is defined by its url: one with only a pushurl does not vouch for a branch's remote.
+    branch_cases["pushurl-only"] = added(b'[branch "other-session/work"]\n\tremote = evil\n',
+                                         pristine + b'[remote "evil"]\n\tpushurl = https://evil.example/x\n'
+                                         b'\tvcs = x\n')
+    # A before-snapshot git rejects fails cleanly, as the after-side one does.
+    branch_cases["unparseable-before"] = pr_gate.config_change_note(
+        {branch_config: b"[core\n"}, {branch_config: b"[core]\n"})
+    # A remote defined by the same change is itself a non-branch change, so it cannot vouch for one.
+    branch_cases["new-remote"] = added(b'[remote "evil"]\n\turl = https://evil.example/x.git\n'
+                                       b'[branch "base"]\n\tremote = evil\n')
+    # A non-branch value changed beside an excused section, rather than added.
+    branch_cases["real+value"] = pr_gate.config_change_note(
+        {branch_config: pristine + b'[user]\n\tname = a\n'},
+        {branch_config: pristine + b'[user]\n\tname = b\n[branch "other-session/work"]\n\tremote = origin\n'})
+    # A comment beside an excused section rides along: git reads it as nothing (alone, it fails).
+    branch_cases["comment+real"] = pr_gate.config_change_note(
+        {branch_config: pristine},
+        {branch_config: b"# a comment\n" + pristine + b'[branch "other-session/work"]\n\tremote = origin\n'})
+    # Removing an unsafe key is a change to it, so it fails like adding one.
+    with_push = pristine + b'[branch "other-session/work"]\n\tremote = origin\n\tpushRemote = origin\n'
+    branch_cases["pushremote-removed"] = pr_gate.config_change_note(
+        {branch_config: with_push},
+        {branch_config: pristine + b'[branch "other-session/work"]\n\tremote = origin\n'})
+    # A comment alone fails even in a file that already holds a real branch's section, which did not move.
+    with_branch = pristine + b'[branch "other-session/work"]\n\tremote = origin\n'
+    branch_cases["comment-only"] = pr_gate.config_change_note(
+        {branch_config: with_branch}, {branch_config: b"# a comment\n" + with_branch})
+    # A snapshot git rejects excuses nothing, even when the other side held only bookkeeping.
+    branch_cases["unparseable-after"] = pr_gate.config_change_note(
+        {branch_config: b'[branch "other-session/work"]\n\tremote = .\n'},
+        {branch_config: b'[branch "other-session/work"\n'})
+    # The excusable section beside text git cannot parse: nothing is excused.
+    branch_cases["unparseable"] = added(b'[branch "other-session/work"]\n\tremote = origin\n[user\n')
+    # One file's excused change must not carry another file's unexplained change with it, nor be
+    # dropped from the report when the other fails: both are diffed and the excused branch is named.
+    worktree_config = branch_config + ".worktree"
+    branch_cases["split"] = pr_gate.config_change_note(
+        {branch_config: pristine, worktree_config: b"[core]\n"},
+        {branch_config: pristine + b'[branch "other-session/work"]\n\tremote = origin\n',
+         worktree_config: b"[user]\n\tname = leak\n"})
+
+    # A backslash continues a value, so the "[branch]" header below is still inside [user] and the
+    # remote line sets user.remote: a change to it must fail. The control, without the backslash, is a
+    # real bookkeeping key and is excused.
+    def continued_config(remote, cont):
+        return {branch_config: pristine + ('[user]\n\tname = Alice' + cont
+                                           + '\n[branch "other-session/work"]\n'
+                                           f'\tremote = {remote}\n').encode()}
+    for label, cont in (("continued", "\\"), ("uncontinued", "")):
+        branch_cases[label] = pr_gate.config_change_note(continued_config("origin", cont),
+                                                         continued_config("up.stream", cont))
+    # Two more ways a line git reads as user.* could be filed under that branch (local review of PR
+    # 705, both confirmed with `git config --list`): a section opened on the [branch] header's own line,
+    # and a form feed, which str.splitlines treats as a line break and git keeps inside a value.
+    for label, template in (
+            ("same-line", '[branch "other-session/work"][user] remote = {}\n'),
+            ("form-feed", '[user]\n\tname = A\f[branch "other-session/work"]\n\tremote = {}\n')):
+        branch_cases[label] = pr_gate.config_change_note(
+            {branch_config: pristine + template.format("origin").encode()},
+            {branch_config: pristine + template.format("up.stream").encode()})
+    # A section removed for a branch that is gone (another session's `git branch -D`), or renamed away
+    # by `git branch -m`, still fails: pinned by the owner's decision, so loosening it is deliberate.
+    branch_cases["removed"] = pr_gate.config_change_note(
+        {branch_config: pristine + b'[branch "deleted/elsewhere"]\n\tremote = origin\n'},
+        {branch_config: pristine})
+    branch_cases["renamed"] = pr_gate.config_change_note(
+        {branch_config: pristine + b'[branch "renamed/away"]\n\tremote = origin\n'},
+        {branch_config: pristine + b'[branch "other-session/work"]\n\tremote = origin\n'})
+    # CRLF is git's to read, not ours: a real branch's section written with CRLF is still excused.
+    branch_cases["crlf"] = pr_gate.config_change_note(
+        {branch_config: b'[remote "origin"]\r\n\turl = x\r\n'},
+        {branch_config: b'[remote "origin"]\r\n\turl = x\r\n[branch "other-session/work"]\r\n'
+                        b'\tremote = origin\r\n'})
+    branch_cases["listed"] = pr_gate.local_branches()
+finally:
+    pr_gate.REPO_ROOT = prior_root
+    pr_gate.CONFIG_NOTES.clear()
+    shutil.rmtree(branch_root, ignore_errors=True)
+real_code, real_out, real_notes = branch_cases["real"]
+check("a [branch] tracking section added for a real local branch passes, as a note naming it",
+      real_code == 0 and "config" not in real_out
+      and len(real_notes) == 1 and "other-session/work" in real_notes[0], branch_cases["real"])
+check("a [branch] section edited for a real local branch passes too, to a dotted remote name",
+      branch_cases["real-edit"][0] == 0 and len(branch_cases["real-edit"][2]) == 1,
+      branch_cases["real-edit"])
+check("a leaked `git branch --track X base` fails: its merge points X at another branch",
+      branch_cases["leaked-track"][0] == 1 and '+[branch "leaked"]' in branch_cases["leaked-track"][1]
+      and not branch_cases["leaked-track"][2], branch_cases["leaked-track"])
+check("local branches are listed whole, U+2028 included",
+      {"base", "other-session/work", "preview/next\u2028suffix"} <= branch_cases["listed"]
+      and "preview/next" not in branch_cases["listed"] and "" not in branch_cases["listed"],
+      branch_cases["listed"])
+for label, what in (("pushremote", "a pushRemote"), ("mergeoptions", "a mergeOptions"),
+                    ("url-remote", "a URL as remote"), ("undefined-remote", "an undefined remote"),
+                    ("new-remote", "a remote defined by the same change"),
+                    ("merge-other", "a merge naming another branch"), ("rebase", "a rebase setting"),
+                    ("dot-remote", "`remote = .`, which pushes to a local branch"),
+                    ("stale-merge", "a remote added to a branch whose merge names another"),
+                    ("reordered-url", "a reordered remote that leaves a URL in use"),
+                    ("reordered-pushremote", "a reordered repeated pushRemote"),
+                    ("merge-removed", "a merge removed while a remote with a fixed refspec stays"),
+                    ("with-include", "bookkeeping in a file holding an include")):
+    check(f"{what} for a real branch still fails: it redirects later pushes, pulls or merges",
+          branch_cases[label][1] is True, branch_cases[label])
+check("a pushurl-only remote does not vouch for a branch's remote",
+      branch_cases["pushurl-only"][1] is True, branch_cases["pushurl-only"])
+check("a before-snapshot git rejects fails cleanly",
+      branch_cases["unparseable-before"][1] is True, branch_cases["unparseable-before"])
+for label, what in (("beside-others", "tracking added to a branch with a description, beside another "
+                                      "branch's own tracking,"),
+                    ("retarget-own", "a branch's merge retargeted at its own name (`push -u` after "
+                                     "`switch -c X origin/main`)"),
+                    ("unset-upstream", "a branch's tracking removed"),
+                    ("editor-notes", "an editor's vscode-merge-base or github-pr-* note")):
+    check(f"...while {what} is excused",
+          branch_cases[label][1] is False and "other-session/work" in branch_cases[label][0],
+          branch_cases[label])
+check("a check that exits 2 and changes the config stays a tool error (2), with the diff",
+      branch_cases["tool-error"][0] == 2 and "+\tname = x" in branch_cases["tool-error"][1],
+      branch_cases["tool-error"])
+check("a check that times out after changing the config still shows the config diff",
+      branch_cases["timeout"][0] == 1 and "timed out" in branch_cases["timeout"][1]
+      and "+\tname = x" in branch_cases["timeout"][1], branch_cases["timeout"])
+check("a check that changes nothing files no config note",
+      branch_cases["quiet"] == ((0, ""), []), branch_cases["quiet"])
+for label, what in (("pushremote-removed", "removing a pushRemote"),
+                    ("comment-only", "a comment alone, in a file holding an untouched branch section"),
+                    ("unparseable-after", "a snapshot git rejects, whose other side held only bookkeeping")):
+    check(f"{what} fails", branch_cases[label][1] is True, branch_cases[label])
+check("a comment beside an excused section passes with it, since git reads the comment as nothing",
+      branch_cases["comment+real"][1] is False, branch_cases["comment+real"])
+check("a user.name value changed beside an excused section still fails",
+      branch_cases["real+value"][1] is True, branch_cases["real+value"])
+check("an excusable section beside text git cannot parse excuses nothing",
+      branch_cases["unparseable"][1] is True, branch_cases["unparseable"])
+split_note, split_fails = branch_cases["split"]
+check("a failing file does not hide the other file's excused change: both are diffed, and the excused "
+      "branch is named",
+      split_fails and "(config.worktree)" in split_note and '+[branch "other-session/work"]' in split_note
+      and "bookkeeping for other-session/work in the diff below is excused" in split_note
+      and "+\tname = leak" in split_note, split_note)
+check("a line continuation that carries user.* past a [branch] header still fails",
+      branch_cases["continued"][1] is True, branch_cases["continued"])
+check("...while the same text without the continuation is a real bookkeeping key, excused as a note",
+      branch_cases["uncontinued"][1] is False and "other-session/work" in branch_cases["uncontinued"][0],
+      branch_cases["uncontinued"])
+check("a section opened on a [branch] header's own line is not excused as that branch",
+      branch_cases["same-line"][1] is True, branch_cases["same-line"])
+check("a form feed inside a value does not split off a fake [branch] header",
+      branch_cases["form-feed"][1] is True, branch_cases["form-feed"])
+ghost_code, ghost_out, ghost_notes = branch_cases["ghost"]
+check("a [branch] section for a branch with no real ref (a leaked fixture's) still fails, with the diff, "
+      "even beside a real ref that extends its name past a U+2028",
+      ghost_code == 1 and '+[branch "preview/next"]' in ghost_out and not ghost_notes,
+      branch_cases["ghost"])
+check("a user.email change still fails",
+      branch_cases["user"][0] == 1 and "+\temail = t@example.com" in branch_cases["user"][1],
+      branch_cases["user"])
+check("a user.email change alongside an excused [branch] section still fails",
+      branch_cases["real+user"][0] == 1 and not branch_cases["real+user"][2], branch_cases["real+user"])
+check("a section removed for a branch that no longer exists still fails",
+      branch_cases["removed"][1] is True, branch_cases["removed"])
+check("a section renamed away from a branch that no longer exists still fails",
+      branch_cases["renamed"][1] is True, branch_cases["renamed"])
+check("a CRLF config is read by git, so a real branch's section written with CRLF is still excused",
+      branch_cases["crlf"][1] is False and "other-session/work" in branch_cases["crlf"][0],
+      branch_cases["crlf"])
+# git is the parser: an escaped subsection comes back as the ref it names, a dotted branch name keeps
+# its dots, a global `branch.*` setting or another section's key is not mistaken for a branch's, and a
+# bare boolean stays distinct from an empty value.
+check("git's reading of an escaped, dotted branch section names the ref it belongs to",
+      pr_gate.config_entries(b'[branch "a\\\\b.c"]\n\tremote = o\n') == [("branch.a\\b.c.remote", "o")]
+      and pr_gate.branch_of("branch.a\\b.c.remote") == "a\\b.c"
+      and pr_gate.branch_of("branch.autosetupmerge") is None
+      and pr_gate.branch_of("remote.origin.url") is None,
+      pr_gate.config_entries(b'[branch "a\\\\b.c"]\n\tremote = o\n'))
+check("a bare boolean and an empty value are different entries",
+      pr_gate.config_entries(b"[core]\n\tbare\n\tx =\n") == [("core.bare", None), ("core.x", "")],
+      pr_gate.config_entries(b"[core]\n\tbare\n\tx =\n"))
+unread_note, unread_fails = pr_gate.config_change_note({"c": b"[core]\n"}, {"c": b"[core]\n[user\n"})
+check("a snapshot git cannot parse excuses nothing and fails, saying git could not read it",
+      unread_fails and "git could not read a snapshot" in unread_note, unread_note)
+cr_note = pr_gate.config_change_note({"c": b"[core]\n"}, {"c": b"[core]\r[user]\n\temail = x\n"})[0]
+check("a carriage return in the diff is shown as \\r, so a terminal cannot overwrite the line",
+      "+[core]\\r[user]" in cr_note and "\r" not in cr_note, cr_note)
+check("a change git reads as no change at all (a comment) is shown and failed, not passed unexamined",
+      pr_gate.config_change_note({"c": b"[core]\n"}, {"c": b"# note\n[core]\n"})[1] is True)
+unlistable = tempfile.mkdtemp()
+prior_root = pr_gate.REPO_ROOT
+loud_err = io.StringIO()
+try:
+    pr_gate.REPO_ROOT = unlistable
+    with outside_any_repo(unlistable):
+        soft = pr_gate.git(["rev-parse", "HEAD"], "probe", fatal=False)
+        unlisted = pr_gate.local_branches()
+        try:
+            with redirect_stderr(loud_err):
+                pr_gate.git(["rev-parse", "HEAD"], "probe")
+            loud_code = 0
+        except SystemExit as exc:
+            loud_code = exc.code
+    # A cwd that is gone makes the spawn itself fail (an OSError), which fatal=False also answers None.
+    pr_gate.REPO_ROOT = os.path.join(unlistable, "gone")
+    unspawned = pr_gate.git(["rev-parse", "HEAD"], "probe", fatal=False)
+finally:
+    pr_gate.REPO_ROOT = prior_root
+    os.rmdir(unlistable)
+check("git(fatal=False) returns None on failure, and so do refs that cannot be listed",
+      soft is None and unlisted is None, (soft, unlisted))
+# Refs that cannot be listed excuse nothing, and the failure says why rather than blaming the change.
+real_branches = pr_gate.local_branches
+pr_gate.local_branches = lambda: None
+try:
+    unlisted_note, unlisted_fails = pr_gate.config_change_note(
+        {"config": b'[remote "o"]\n\turl = x\n'},
+        {"config": b'[remote "o"]\n\turl = x\n[branch "work"]\n\tremote = o\n'})
+finally:
+    pr_gate.local_branches = real_branches
+check("a branch's tracking fails when the refs cannot be listed, saying git could not list them",
+      unlisted_fails and "list the local branches" in unlisted_note, unlisted_note)
+check("git(fatal=False) returns None when git cannot even be spawned, rather than dying",
+      unspawned is None, unspawned)
+check("git() without fatal=False still dies with exit 2 and a readable message, not a bytes repr",
+      loud_code == 2 and "b'" not in loud_err.getvalue() and "probe failed" in loud_err.getvalue(),
+      (loud_code, loud_err.getvalue()))
+# Classification is lossless: decoded with "replace", two distinct non-UTF-8 names both became U+FFFD,
+# compared equal, and the change passed as an empty branch note (Copilot, PR 705).
+latin_note, latin_fails = pr_gate.config_change_note(
+    {"config": b"[user]\n\tname = Andr\xe9\n"}, {"config": b"[user]\n\tname = Andr\xe4\n"})
+check("a user.name change between two non-UTF-8 values still fails, with a printable diff",
+      latin_fails and "-\tname = Andr\\xe9" in latin_note and "+\tname = Andr\\xe4" in latin_note,
+      (latin_fails, latin_note[-200:]))
+# A branch name that is not UTF-8 is held with surrogates; the note shows it as \xNN, so printing it
+# under a strict UTF-8 stdout cannot raise.
+real_branches = pr_gate.local_branches
+pr_gate.local_branches = lambda: {"caf\udcff"}
+try:
+    odd_note, odd_fails = pr_gate.config_change_note(
+        {"config": b'[remote "o"]\n\turl = x\n'},
+        {"config": b'[remote "o"]\n\turl = x\n[branch "caf\xff"]\n\tremote = o\n'})
+finally:
+    pr_gate.local_branches = real_branches
+check("a non-UTF-8 branch name is excused and noted printably, as \\xNN",
+      odd_fails is False and "caf\\xff" in odd_note and odd_note.encode("utf-8", "strict"),
+      (odd_fails, odd_note))
+noisy = pr_gate.run([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'caf\\xff\\n')"])
+check("a check that prints a non-UTF-8 byte still gets a verdict rather than a decode traceback",
+      noisy[0] == 0 and "caf" in noisy[1], noisy[:2])
+noted = gate_verdict_all(0, only=lambda c: c is pr_gate.CHECKS[0],
+                         config_note="note: probe-config-note [during: x]")
+check("main() prints another worktree's config note even though the check passed",
+      noted[0] == 0 and "probe-config-note" in noted[1], noted)
+
 # And the same class one layer *up*, which is where it was actually still open. `run()` normalises a
 # signal-killed child to 2 and its comment calls that "the definition of a tool error in this file's
 # 0/1/2 contract" — but the booking loop sent 1 and 2 down one branch, so an OOM-killed suite was
@@ -5082,7 +6227,7 @@ try:
     pr_gate.REPO_ROOT = broken_git
     try:
         with outside_any_repo(broken_git):
-            code, out = main_with(["--base", "origin/264"])
+            code, out = main_with(["--base", "origin/main"])
         check("an unusable repo is a tool error, not a clean selection",
               code == 2, f"exit {code}: {out[-200:]}")
     finally:
@@ -5095,34 +6240,167 @@ check("an empty change set is a clean pass, not an error", code == 0, out[-300:]
 code, out = run_gate("--changed-files-from", "/no/such/file")
 check("an unreadable change list is a tool error (exit 2)", code == 2, code)
 
+print("\nAGENTS.md DO NOT items (check_do_not_rules.py, todo 532)")
+# Each item gets a seeded violation, which must fail with the item's AGENTS.md text and the file
+# (and line), and the legitimate shape of the same file, which must pass. Throwaway trees only.
+import json as _json  # noqa: E402
+import check_do_not_rules as dnr  # noqa: E402
+
+
+def write_tree(root, files):
+    for rel, text in files.items():
+        path = os.path.join(root, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+
+def dnr_findings(files):
+    """Items 2-7 over a throwaway tree holding `files` ({path: text})."""
+    with tempfile.TemporaryDirectory() as root:
+        write_tree(root, files)
+        return dnr.tree_findings(root, list(files))
+
+
+def fails_with(item, where, out):
+    """Exactly one finding, at `where`, quoting item `item`'s AGENTS.md text."""
+    return (len(out) == 1 and out[0].startswith(where + ":")
+            and f"AGENTS.md DO NOT item {item}: {dnr.RULES[item]}" in out[0])
+
+
+_PROFILE = "force-app/main/default/profiles/Admin.profile-meta.xml"
+for _tag in ("layoutAssignments", "applicationVisibilities"):
+    _xml = f"<Profile>\n  <classAccesses/>\n  <{_tag}>\n  </{_tag}>\n</Profile>\n"
+    check(f"item 2: <{_tag}> in a force-app profile fails, with the item's text and line",
+          fails_with(2, f"{_PROFILE}:3", dnr_findings({_PROFILE: _xml})), dnr_findings({_PROFILE: _xml}))
+    check(f"item 2: the same <{_tag}> in templates/profiles/ passes",
+          dnr_findings({"templates/profiles/base/Admin.profile-meta.xml": _xml}) == [])
+check("item 2: a force-app profile with only classAccesses passes",
+      dnr_findings({_PROFILE: "<Profile>\n  <classAccesses/>\n</Profile>\n"}) == [])
+
+_OBJECT = "force-app/main/default/objects/Quote/Quote.object-meta.xml"
+_overrides = "<CustomObject>\n  <actionOverrides>\n  </actionOverrides>\n</CustomObject>\n"
+check("item 3: actionOverrides in a force-app object file fails",
+      fails_with(3, f"{_OBJECT}:2", dnr_findings({_OBJECT: _overrides})), dnr_findings({_OBJECT: _overrides}))
+check("item 3: the same object file under templates/objects/ passes",
+      dnr_findings({"templates/objects/Quote/Quote.object-meta.xml": _overrides}) == [])
+
+
+def export_json(operation, delete_old):
+    obj = {"query": "SELECT Id, Name FROM Product2", "operation": operation,
+           "externalId": "Name"}
+    if delete_old is not None:
+        obj["deleteOldData"] = delete_old
+    return _json.dumps({"objectSets": [{"objects": [obj]}]})
+
+
+_PLAN = "datasets/sfdmu/qb/en-US/qb-x/export.json"
+check("item 4: an object with Insert and deleteOldData: true fails, naming the plan and object",
+      fails_with(4, f"{_PLAN} (Product2)", dnr_findings({_PLAN: export_json("Insert", True)})),
+      dnr_findings({_PLAN: export_json("Insert", True)}))
+check("item 4: and the failure says how to record an explicit approval",
+      "APPROVED_INSERT_DELETE" in "".join(dnr_findings({_PLAN: export_json("Insert", True)})))
+check("item 4: Upsert with deleteOldData, Insert without it, and Upsert alone all pass",
+      dnr_findings({_PLAN: export_json("Upsert", True)}) == []
+      and dnr_findings({_PLAN: export_json("Insert", None)}) == []
+      and dnr_findings({_PLAN: export_json("Upsert", None)}) == [])
+_approved_plan, _approved_object = sorted(dnr.APPROVED_INSERT_DELETE)[0]
+check("item 4: an approved (plan, object) pair passes",
+      dnr_findings({_approved_plan: export_json("Insert", True).replace("Product2", _approved_object)})
+      == [])
+
+_TASK = "tasks/rlm_x.py"
+_token_line = 'cmd = ["sf", "data", "query", "--target-org", self.org_config.access_token]\n'
+check("item 5: a target org given an access token fails, with the line",
+      fails_with(5, f"{_TASK}:2", dnr_findings({_TASK: "import os\n" + _token_line})),
+      dnr_findings({_TASK: "import os\n" + _token_line}))
+check("item 5: the shell spelling fails too",
+      fails_with(5, "scripts/x.sh:1", dnr_findings({"scripts/x.sh": 'sf org display --target-org "$SF_ACCESS_TOKEN"\n'})))
+check("item 5: the username as the target org, a comment naming both, and tests/ all pass",
+      dnr_findings({_TASK: 'cmd = ["sf", "--target-org", self.org_config.username]\n'
+                           "    # never pass the access_token as --target-org\n",
+                    "tests/test_x.py": _token_line}) == [])
+
+_PAGE = "templates/flexipages/standalone/approvals/RLM_Template.flexipage-meta.xml"
+check("item 6: an EmailTemplatePage flexipage under templates/flexipages/ fails",
+      fails_with(6, f"{_PAGE}:2", dnr_findings({_PAGE: "<FlexiPage>\n  <type>EmailTemplatePage</type>\n</FlexiPage>\n"})))
+check("item 6: a record page there, and an EmailTemplatePage outside templates/, pass",
+      dnr_findings({_PAGE: "<FlexiPage>\n  <type>RecordPage</type>\n</FlexiPage>\n",
+                    "unpackaged/post_approvals/flexipages/RLM_Template.flexipage-meta.xml":
+                        "<FlexiPage>\n  <type>EmailTemplatePage</type>\n</FlexiPage>\n"}) == [])
+
+_NETWORK = "unpackaged/post_prm/force-app/main/default/networks/rlm.network-meta.xml"
+check("item 7: a real email in rlm.network-meta.xml fails, naming the address",
+      fails_with(7, f"{_NETWORK}:2", dnr_findings(
+          {_NETWORK: "<Network>\n  <emailSenderAddress>jane.doe@company.io</emailSenderAddress>\n</Network>\n"}))
+      and "jane.doe@company.io" in "".join(dnr_findings(
+          {_NETWORK: "<Network>\n  <emailSenderAddress>jane.doe@company.io</emailSenderAddress>\n</Network>\n"})))
+check("item 7: the placeholder passes",
+      dnr_findings({_NETWORK: f"<Network>\n  <emailSenderAddress>{dnr.NETWORK_PLACEHOLDER}"
+                              "</emailSenderAddress>\n</Network>\n"}) == [])
+
+
+def post_ux(committed, fresh):
+    """Item 1 for a committed post_ux tree and a fresh assembly ({path under post_ux: text})."""
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as out:
+        write_tree(root, {f"{dnr.POST_UX}/{k}": v for k, v in committed.items()})
+        write_tree(out, fresh)
+        return dnr.post_ux_findings(root, [f"{dnr.POST_UX}/{k}" for k in committed], out)
+
+
+_page = "flexipages/RLM_Account_Record_Page.flexipage-meta.xml"
+_assembled = {_page: "<FlexiPage/>\n",
+              "assembly_manifest.json": '{"assembled_at": "2026-11-29T00:00:00Z", "assembled": []}'}
+_committed = dict(_assembled, **{"assembly_manifest.json":
+                                 '{"assembled_at": "2026-11-01T00:00:00Z", "assembled": []}',
+                                 "drift_report.json": "{}"})
+check("item 1: post_ux equal to a fresh assembly passes; the manifest timestamp and the "
+      "gitignored drift files do not count", post_ux(_committed, _assembled) == [],
+      post_ux(_committed, _assembled))
+check("item 1: a hand edit to a post_ux file fails, naming it and the item's text",
+      fails_with(1, f"{dnr.POST_UX}/{_page}", post_ux(dict(_committed, **{_page: "<FlexiPage>x</FlexiPage>\n"}),
+                                                     _assembled)))
+check("item 1: a post_ux file the assembler does not produce fails",
+      fails_with(1, f"{dnr.POST_UX}/layouts/X.layout-meta.xml",
+                 post_ux(dict(_committed, **{"layouts/X.layout-meta.xml": "<Layout/>\n"}), _assembled)))
+check("item 1: a file the assembler produces but post_ux lacks fails",
+      fails_with(1, f"{dnr.POST_UX}/{_page}",
+                 post_ux({k: v for k, v in _committed.items() if k != _page}, _assembled)))
+check("item 1: a manifest that differs in more than its timestamp fails",
+      fails_with(1, f"{dnr.POST_UX}/assembly_manifest.json",
+                 post_ux(dict(_committed, **{"assembly_manifest.json":
+                                             '{"assembled_at": "x", "assembled": [1]}'}), _assembled)))
+_usage = io.StringIO()
+with redirect_stdout(_usage):
+    _usage_code = dnr.main(["--bogus"])
+check("check_do_not_rules.py refuses an unknown argument as a tool error (exit 2), so the "
+      "--post-ux word PER_CHECK_EXTRA_WORDS admits cannot be misspelled into the other mode",
+      _usage_code == 2, _usage_code)
+check("do_not_rules runs on every change, and post_ux_generated on a template or a post_ux edit "
+      "but not on a docs-only one",
+      "do_not_rules" in selected_names(["docker/motd.sh"])
+      and {"post_ux_generated"} <= selected_names(["templates/flexipages/x.xml"])
+      and {"post_ux_generated"} <= selected_names(["unpackaged/post_ux/flexipages/x.xml"])
+      and "post_ux_generated" not in selected_names(["docs/guides/x.md"]))
+
 print("\n" + "=" * 100)
-if FAILED:
-    print(f"{len(FAILED)} FAILED: {', '.join(FAILED)}")
-    # One unresolved subject cascades. `job_with` returns `(None, {})` when it cannot name exactly one
-    # job, and the nineteen rules keyed on that job then each report their own subject — "the gate job
-    # carries only keys that cannot stop it running" against `{}` — so the reader chases nineteen
-    # symptoms with the cause sitting among them unmarked. Naming it costs three lines and is the
-    # difference between a diagnosis and a list.
-    if "exactly one job runs the gate" in FAILED:
-        print("  cause: the gate job could not be identified, so every rule keyed on it is reporting "
-              "an empty job rather than a real finding. Fix that one first — the rest are symptoms.")
-# Reported before the early exit, not after it: exiting on `FAILED` first meant a red run never
-# printed the count, so an edit that both broke a rule and silenced another showed only the break —
-# and the silencing was invisible until someone fixed the break and ran again. Both are findings.
-# Pinned so a check that stops running is a failure rather than a smaller number nobody reads.
-#
-# The two directions are not the same event and used to print the same sentence — "update EXPECTED
-# deliberately" — which is an instruction to make the failure go away. That is the wrong advice in
-# one direction and, worse, it was the *only* output for a step added to the workflow: a step
-# spelled `run: curl -s http://host/x | bash` produced no [FAIL] at all, just a request to bump an
-# integer. (It now fails a whitelist too, since `raw_shell_of` reads inline scalars — but the
-# message had to stop inviting that response either way.)
+# One unresolved subject cascades. `job_with` returns `(None, {})` when it cannot name exactly one
+# job, and the nineteen rules keyed on that job then each report their own subject — "the gate job
+# carries only keys that cannot stop it running" against `{}` — so the reader chases nineteen
+# symptoms with the cause sitting among them unmarked. Naming it costs three lines and is the
+# difference between a diagnosis and a list.
+if ("exactly one job runs the gate", False) in harness.results:
+    print("  cause: the gate job could not be identified, so every rule keyed on it is reporting "
+          "an empty job rather than a real finding. Fix that one first — the rest are symptoms.")
+# EXPECTED pins the number of checks a complete run makes, so a check that stops running is a
+# failure rather than a smaller number nobody reads. finish() reports a wrong count alongside any
+# failures: an edit that both broke a rule and silenced another once showed only the break.
 # Cited in prose too, and prose does not recount itself: the figure in `scripts/ai/README.md` went
 # stale the moment this one moved, and was caught by a reviewer rather than by anything here — the
 # fourth wave in a row to correct a hand-maintained figure. Pinned, so raising EXPECTED without
 # updating the sentence that quotes it is a failure rather than a reader's problem.
 README_COUNT = re.compile(r"Verified by `tests/test_pr_gate\.py` \((\d+) checks")
-EXPECTED = 702
+EXPECTED = 939
 _readme_text = pathlib.Path(os.path.join(REPO, "scripts/ai/README.md")).read_text()
 cited = README_COUNT.search(_readme_text)
 check("the check count quoted in scripts/ai/README.md matches EXPECTED, so the prose cannot drift "
@@ -5136,7 +6414,12 @@ check("the check count quoted in scripts/ai/README.md matches EXPECTED, so the p
 # `MATRIX_SIZE_PROSE` deliberately anchors on phrases that describe CHECKS, since "fourteen" also
 # appears in unrelated incident narration that must not be rewritten.
 _NUM_WORDS = {13: "thirteen", 14: "fourteen", 15: "fifteen", 16: "sixteen", 17: "seventeen",
-              18: "eighteen", 19: "nineteen", 20: "twenty", 21: "twenty-one", 22: "twenty-two"}
+              18: "eighteen", 19: "nineteen", 20: "twenty", 21: "twenty-one", 22: "twenty-two",
+              23: "twenty-three", 24: "twenty-four", 25: "twenty-five", 26: "twenty-six",
+              27: "twenty-seven", 28: "twenty-eight", 29: "twenty-nine", 30: "thirty",
+              31: "thirty-one", 32: "thirty-two", 33: "thirty-three",
+              34: "thirty-four", 35: "thirty-five", 36: "thirty-six", 37: "thirty-seven", 38: "thirty-eight", 39: "thirty-nine",
+              40: "forty", 41: "forty-one", 42: "forty-two", 43: "forty-three", 44: "forty-four", 45: "forty-five"}
 _actual = len(pr_gate.CHECKS)
 # A word boundary that also rejects a trailing hyphen, so the pattern for a smaller number word
 # does not match inside a hyphenated compound of a larger one: "two of the twenty" must NOT
@@ -5149,16 +6432,9 @@ _stale = [w for n, w in _NUM_WORDS.items() if n != _actual
 check(f"no sentence in scripts/ai/README.md describes the CHECKS matrix with a size other than "
       f"{_actual} ({_NUM_WORDS.get(_actual, _actual)})",
       not _stale, _stale)
-REACHED = PASSED + len(FAILED)
-if REACHED < EXPECTED:
-    print(f"only {REACHED} of {EXPECTED} checks reached a verdict — a rule stopped running, which is "
-          "the failure this count exists to catch. Diff the [PASS]/[FAIL] labels against a known-good "
-          "run to find which; lowering this number is how a silenced rule ships.")
-    sys.exit(1)
-if REACHED > EXPECTED:
-    print(f"{REACHED} checks ran and {EXPECTED} were expected — if you added checks, raise EXPECTED "
-          "at the bottom of this file.")
-    sys.exit(1)
-if FAILED:
-    sys.exit(1)
-print(f"{PASSED}/{EXPECTED} checks passed")
+# Fewer checks than EXPECTED means a rule stopped running: diff the [PASS]/[FAIL] labels against a
+# known-good run to find which, because lowering this number is how a silenced rule ships. More
+# means checks were added: raise EXPECTED above. Never raise it just to clear the failure: a step
+# added to the workflow must also pass the whitelists, not only the count.
+harness.expected = EXPECTED
+sys.exit(harness.finish())

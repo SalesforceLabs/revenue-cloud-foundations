@@ -9,11 +9,10 @@ description: >-
 
 # Constraint Models (CML)
 
-Working with Revenue Cloud Constraint Modeling Language models — the rules that decide
-what a configurator will let a user select inside a bundle.
-
-Covers the file layout, the four records a bundle member needs, how a change reaches an
-org, and why a change can appear to deploy and still not take effect.
+Revenue Cloud Constraint Modeling Language models: the rules that decide what a
+configurator lets a user select inside a bundle. Covers the file layout, the four records
+a bundle member needs, how a change reaches an org, size limits, runtime behavior, and
+tooling (`scripts/constraint_models/`).
 
 **Related:** `datasets/constraints/README.md` (the `export_cml` / `import_cml` /
 `validate_cml` utility reference) · `.cursor/skills/expression-sets/SKILL.md` (Expression
@@ -25,12 +24,15 @@ Sets generally — constraint models are Expression Sets with `UsageType=Constra
 
 1. **The `.ffxblob` is plain text and it IS the artifact.** `import_cml` uploads it
    verbatim. Edit the blob.
-2. **`scripts/cml/*.cml` is reference only.** Editing it changes nothing in any org. Where
-   a model ships one, keep it byte-identical to the blob (`cp` from the blob) — not every
-   model does.
+2. **Validate the dataset you will import.** Pass `validate_cml -o data_dirs <directory>`
+   to check its shipped blob against its own associations. Standalone `.cml` files
+   require an explicit `cml_dir`; they are not deployment artifacts.
 3. **Importing into an ACTIVE version does not redeploy the model.** The version must be
-   cycled — deactivate then reactivate — after the upload. `prepare_constraints` does this
-   for the models it names. **A standalone `import_cml` does not**, so cycle it yourself.
+   cycled — deactivate then reactivate — after the upload, **through the constraint-version
+   resource**, which is what `manage_expression_sets` uses for constraint models. A plain
+   `ExpressionSetVersion.IsActive` update (sObject API, `sf data update`) flips the record but
+   never reaches the solver, so the org keeps running the old model. `prepare_constraints`
+   cycles the models it names. **A standalone `import_cml` does not**, so cycle it yourself.
    See [Making a change reach an org](#making-a-change-reach-an-org).
 4. **Only the configurator proves deployment.** Reading `ConstraintModel` back proves the
    blob was *stored* — it is the same field `import_cml` writes. It cannot tell you the
@@ -43,17 +45,23 @@ Sets generally — constraint models are Expression Sets with `UsageType=Constra
    but **it half-applies first**: rows that did resolve are already created and the old
    ESC rows are not deleted. The blob is not uploaded, and a clean rerun clears the mix,
    so fix the cause and run it again.
-7. **Exactly one model per family may be active** — for QuantumBit that means
-   `QuantumBitBundle` *or* `Complete` *or* `PCM`, currently Bundle. Unrelated models
-   (`Server2`, and the mfg models when they land) are active alongside it, so **discover
-   what is active before deactivating anything** rather than reading a name out of a
-   document. See [Discovering what you are working with](#discovering-what-you-are-working-with).
+7. **Do not activate overlapping models.** The shipped QB build uses Bundle for
+   software and Server2 for hardware. Discover the org's active models before
+   changing versions; unrelated model families can be active together.
+8. **Runtime users must be able to see the model's `ExpressionSet` record.** On a cold
+   solver (every template-spun org, since the cache is keyed by org; also any org whose models
+   were activated by an `IsActive` update), the first configuration-rules run redeploys
+   the models as the running user and reads the `ExpressionSet` rows in user mode. The
+   criteria sharing rule `ExpressionSet.RLM_Constraint_Models_Read` in `post_constraints`
+   shares `UsageType = Constraint` sets Read with all internal users. Without it, every
+   non-admin fails with "Something went wrong while running configuration rules" until an
+   admin runs the rules once. See [troubleshooting → Constraints / CML Errors](../troubleshooting/feature-and-transaction-errors.md#constraints--cml-errors).
 
 ---
 
 ## DO NOT
 
-- **DO NOT** edit `scripts/cml/*.cml` and expect an org to change. It is documentation.
+- **DO NOT** edit a standalone `.cml` file and expect an org to change. Edit the dataset blob.
 - **DO NOT** treat `.ffxblob` as binary. It is ASCII CML source (`file` reports it as
   "c program text").
 - **DO NOT** report a model change as verified because `import_cml` succeeded, **or**
@@ -83,7 +91,9 @@ Use this skill when you are:
 - debugging "product fails Product Validation when selected" in the configurator;
 - debugging a model change that deployed but did not take effect;
 - adding a whole new constraint model (see `datasets/constraints/README.md` →
-  *Adding New Models*).
+  *Adding New Models*);
+- sizing a bundle's component quantities from attribute answers (see
+  [Sub-Files](#sub-files)).
 
 ---
 
@@ -120,8 +130,7 @@ ls -d datasets/constraints/*/*/          # one directory per model, grouped by v
 find datasets/constraints -name '*.ffxblob'
 ```
 
-The **blob** set is the real inventory. A model can ship a blob with no matching
-`scripts/cml/<Model>.cml` reference copy.
+The **blob** set is the model inventory and the only checked-in CML source.
 
 **3. What the flow imports and activates** — authoritative for what a build will end up
 with, and the list to edit when adding a model:
@@ -148,9 +157,6 @@ datasets/constraints/<vertical>/<Model>/     # e.g. qb/QuantumBitBundle, mfg/fue
 ├── ProductRelatedComponent.csv              # legacy Id -> composite key map
 └── blobs/
     └── ESDV_<Model>_V1.ffxblob              # THE MODEL. Plain text CML.
-
-scripts/cml/<Model>.cml                      # reference copy, byte-identical to the blob
-                                             # (optional — QuantumBitPCM ships without one)
 ```
 
 Ids in these CSVs are from the **authoring** org and are placeholders. `import_cml` remaps
@@ -158,32 +164,12 @@ them: `Product2` by **Name**, `ProductRelatedComponent` by **composite key**. So
 placeholder Id only has to be internally consistent, and mnemonic ones are conventional
 (`01tWt000009CMTE` → Each, `...CMTF` → Flat, `...CMTB` → Bounded).
 
-⚠️ `QuantumBitPCM` has a blob and **no** reference `.cml`, so the blob set — not the
-`.cml` set — is the authoritative inventory of shipped models.
-
 ### What this repo ships today
 
-Concrete instances, correct as of Release 262 — **verify with the queries above rather
-than trusting this table**, which is a snapshot and will age:
-
-| Model | Data dir | Reference `.cml` | Activated by `prepare_constraints`? |
-|---|---|---|---|
-| `QuantumBitBundle` | `datasets/constraints/qb/QuantumBitBundle` | yes | **yes** — the active QB model |
-| `QuantumBitComplete` | `datasets/constraints/qb/QuantumBitComplete` | yes | no — imported inactive, kept for A/B |
-| `QuantumBitPCM` | `datasets/constraints/qb/QuantumBitPCM` | **no** | no — imported inactive, kept for A/B |
-| `Server2` | `datasets/constraints/qb/Server2` | yes | **yes** — a separate model, not part of the QuantumBit family |
-
-Two models are active at once, and that is correct: **`Server2` is not a QuantumBit
-model.** The one-active-model rule is scoped to a family — exactly one of
-`QuantumBitBundle` / `QuantumBitComplete` / `QuantumBitPCM` may be active — and says
-nothing about unrelated models alongside it. Read "active" per family, not per org, before
-deactivating anything.
-
-(`Server2` lives under `datasets/constraints/qb/` for historical reasons; the directory it
-sits in does not make it a QuantumBit model.)
-
-Manufacturing adds `datasets/constraints/mfg/…` when that series lands, which is exactly
-why the discovery queries matter more than this table.
+The 264 QB build imports and activates `QuantumBitBundle` and `Server2`, from their
+respective directories under `datasets/constraints/qb/`. Manufacturing examples
+remain under `datasets/constraints/mfg/` for standalone import. Discover live state
+with the queries above; the blob and flow inventories supersede this snapshot.
 
 ---
 
@@ -213,14 +199,8 @@ Port count tracks `relation` count, not `type` count:
 
 | Model | Type | Port | `relation`s in the CML |
 |---|---:|---:|---:|
-| `QuantumBitComplete` | 29 | 28 | 28 |
 | `Server2` | 41 | 40 | 40 |
 | `QuantumBitBundle` | 33 | 28 | 29 |
-| `QuantumBitPCM` | 12 | **0** | — |
-
-`QuantumBitPCM` is the case that disproves any "every type needs a Port" rule: it is a
-virtual-quote model whose types are cart line items, not bundle components, so it has
-**zero** Ports and is correct that way.
 
 Bundle's 29 relations against 28 Ports is the same distinction in miniature — the odd one
 is `lineitems` on the `@(virtual = "true") Quote` container, a cart-level relation rather
@@ -232,181 +212,37 @@ apply.
 
 ### Sequence is part of the composite key
 
-`import_cml` resolves a Port association's PRC in two hops, and neither one reads the
-SFDMU plan's PRC rows:
-
-1. **Legacy Id → composite key**, built from the **constraint dir's own**
-   `ProductRelatedComponent.csv` (`tasks/rlm_cml.py:842-854`), as
-   `ParentProduct.Name | ChildProduct.Name | ChildProductClassification.Name |
-   ProductRelationshipType.Name | Sequence`.
-2. **Composite key → real Id**, matched against `ProductRelatedComponent` records
-   **queried from the target org** (`tasks/rlm_cml.py:868-892`).
-
-`dataset_dirs` contributes only candidate *names* — products, classifications and PRC
-parents — and those merely scope the org lookups, here as
-`WHERE ParentProduct.Name IN (…) OR Name IN (…)`. It never supplies a composite key.
-
-**So the sequence in the constraint dir has to match the PRC row the org actually holds.**
-The plan matters because it is what loads that row — which is why copying the sequence
-from the plan is the right authoring move. But when a Port fails to resolve, **query the
-org**; do not diff the two CSVs. An org whose plan was never loaded, or was loaded from a
-different revision, disagrees with the plan on disk.
-
-It fails loudly rather than silently — `ImportCML` logs `Could not resolve
-ReferenceObjectId` per row and accumulates `unresolved_tags` — but **it does not fail
-atomically**, and the distinction matters when you are recovering.
-
-`create_record()` is called inline for every row as the loop walks the ESC list, so by the
-time a failure is diagnosed the rows that *did* resolve are already in the org. Step 6
-(delete the old ESC records) is skipped on a failed import, so the previous generation of
-rows is still there too. The task says so itself: *"Import had errors -- skipping deletion
-of old ESC records. Target org may contain a mix of old and new constraints."*
-
-**Two failure modes. Both now fail loudly** — they did not always:
-
-| Failure | Raises? | Org left holding |
-|---|---|---|
-| A reference will not resolve (bad `Sequence`, missing product) | **yes** (not in `dry_run`) | every pre-existing ESC row, plus whatever was created before the failure; blob **not** uploaded |
-| `create_record()` fails but every reference resolved | **yes** (not in `dry_run`) | same |
-
-Usually that means a *mix* of old and new — but not always: if every create failed there
-are no new rows, and on a model with no prior rows there is no old generation to mix with.
-Query the ESC set rather than assuming.
-
-Both converge on `describe_esc_import_failure()` in `tasks/rlm_cml.py`, and steps 6-7 run
-through `_finalize_esc_import()`. The raise happens *after* the "skipping deletion of old
-ESC records" warning and *before* the blob upload, so the model is never uploaded over a
-partial ESC set. **A `dry_run` logs the same diagnosis at error level and does not raise** —
-it wrote nothing, so nothing is left behind.
-
-> ⚠️ **Before this fix, the second mode exited 0.** `unresolved_tags` was empty so the raise
-> never fired: the blob uploaded, `Import complete` logged, and the task returned success
-> over a partial set. `prepare_constraints` runs `import_cml`, so a build could go green
-> carrying a partial constraint model. If you are reading logs from an older build, an
-> `Import complete` there does **not** mean every ESC row landed.
-
-**A clean rerun cleans up after either failure.** The existing-ESC snapshot is taken fresh
-at the top of every run (`WHERE ExpressionSetId = …`, unfiltered otherwise), so it captures
-the old generation *and* the partial rows left by the failed run; a pass that resolves and
-creates everything then deletes the whole snapshot. Fix the cause and rerun — you do not
-have to clear the mix by hand.
-
-What does not self-correct is a rerun that *also* fails: the delete is skipped again and
-another partial generation layers on. So if the import errored, rerun until one pass is
-clean.
-
-A dry run surfaces the resolution warnings without touching the org, which is why it is
-worth reading rather than just checking its exit code.
-
----
+`import_cml` resolves a Port association's `ProductRelatedComponent` through a composite
+key that includes `Sequence`. Details and failure modes: [import-and-deploy.md](import-and-deploy.md#sequence-is-part-of-the-composite-key).
 
 ## Making a change reach an org
 
 **`import_cml` uploads the blob; it does not redeploy the model.** If the target
 `ExpressionSetDefinitionVersion` is already `Active`, the new model is stored and the org
-keeps running the old one — and the import reports success.
+keeps running the old one, and the import reports success. Deactivate, import, activate
+through the constraint-version resource (a plain `IsActive` update does not deploy).
+Commands, the rerun behavior of `prepare_constraints`, downtime, moving a model between
+orgs and writing models programmatically:
+[import-and-deploy.md](import-and-deploy.md).
 
-```bash
-# manage_expression_sets does NOT accept --org (see Known gaps) -- it uses the DEFAULT org.
-# Set the default first so all three steps hit the same org.
-cci org default <cci_alias>
+## Ramp groups and segments
 
-# <Version>  = the ApiName from the discovery query, e.g. QuantumBitBundle_V1
-# <DataDir>   = the model's directory under datasets/constraints/, from `ls -d`
-# <PlanDir>   = the SFDMU plan that loaded the ESC's Product2/PRC rows into the org
-#               (it supplies the names that scope import_cml's lookup queries)
-cci task run manage_expression_sets -o operation deactivate_versions \
-    -o version_full_names "<Version>"
+Rules that target quote groups, ramp groups and ramp segments: [ramp-groups.md](ramp-groups.md).
 
-cci task run import_cml --org <cci_alias> \
-    -o data_dir <DataDir> \
-    -o dataset_dirs "<PlanDir>"
+---
 
-cci task run manage_expression_sets -o operation activate_versions \
-    -o version_full_names "<Version>"
-```
+## Sub-Files
 
-<details><summary>Filled in for the QuantumBit bundle, as an example</summary>
-
-```bash
-cci task run manage_expression_sets -o operation deactivate_versions \
-    -o version_full_names "QuantumBitBundle_V1"
-cci task run import_cml --org <cci_alias> \
-    -o data_dir datasets/constraints/qb/QuantumBitBundle \
-    -o dataset_dirs "datasets/sfdmu/qb/en-US/qb-pcm"
-cci task run manage_expression_sets -o operation activate_versions \
-    -o version_full_names "QuantumBitBundle_V1"
-```
-
-</details>
-
-`prepare_constraints` does this for you at steps 11-12; a standalone `import_cml` does
-not. See below.
-
-### How the flow handles it, and why step 11 looks redundant
-
-`manage_expression_sets` is the right tool: `_update_version_status` queries
-`ExpressionSetVersion` by `ApiName` and PATCHes `IsActive`
-(`tasks/rlm_manage_expression_sets.py:527-591`) — the same record and field the Constraint
-Builder UI toggles.
-
-`prepare_constraints` orders it like this:
-
-```
- 7-10. import_cml  Complete, Server2, PCM, Bundle
-11.    deactivate  -> QuantumBitComplete_V1, QuantumBitPCM_V1, QuantumBitBundle_V1, Server2_V1
-12.    activate    -> Server2_V1, QuantumBitBundle_V1
-```
-
-Those names are the flow's current configuration, not a rule — read them from
-`cci flow info prepare_constraints` rather than from here.
-
-**Every version step 12 activates also appears in step 11 — deliberately.**
-That is the invariant to preserve: `QuantumBitBundle_V1` and `Server2_V1` are both
-activated, so both must be deactivated first. Steps 7–10 upload into a
-version that may already be active, which stores the blob without redeploying the runtime
-model; step 11 then deactivates Bundle and step 12 reactivates it, giving the
-deactivate/reactivate cycle that makes the platform pick the new model up. Removing Bundle
-from step 11 would make step 12 a no-op on an already-active version and the flow would
-report success while the org kept running the old model. It is a no-op on a fresh build,
-where versions are created inactive.
-
-> Verified at step level on a scratch org: Bundle `true` → deactivated → `true`, with
-> Complete and PCM left `false`. **Not yet verified end-to-end** — that a full flow run
-> against an org with an already-active model carries a change through to the configurator
-> still needs a real build, and is tracked separately.
-
-**A standalone `import_cml` gets none of this** — it uploads and stops. That is the normal
-way to ship a model change, so cycle the version yourself afterwards:
-
-```bash
-cci org default <cci_alias>   # manage_expression_sets does not accept --org, see Known gaps
-
-# <Version> is the ApiName from the discovery query — e.g. QuantumBitBundle_V1,
-# Server2_V1, or whatever the org actually reports as active for the model you changed.
-cci task run manage_expression_sets -o operation deactivate_versions \
-    -o version_full_names "<Version>"
-cci task run manage_expression_sets -o operation activate_versions \
-    -o version_full_names "<Version>"
-```
-
-Cycle **the version you imported into**. If several models are active, cycling an
-unrelated one proves nothing and briefly deactivates a model something else may depend on.
-
-or do the same in the UI: the Constraint Model record is the `ExpressionSet` record page
-(`/lightning/r/ExpressionSet/<9QL…>/view`), its **Constraint Model Versions** related list
-is `ExpressionSetVersion`, and opening a version launches **Constraint Builder**, whose
-toolbar carries **Sync**, **Deactivate** and **Save**.
-
-Salesforce documents the requirement:
-
-> "If the table data is deployed when the constraint model is activated, and you add
-> records to the table after constraint model activation, to fetch the new table data at
-> runtime you must deactivate and reactivate the constraint model."
-> — Help, *Import Object Data* (262)
-
-> **Not yet investigated:** the builder's **Sync** button, which is distinct from
-> activate/deactivate. Its effect is unknown — do not assume it is a no-op.
+| File | Read this when... |
+|---|---|
+| [`import-and-deploy.md`](import-and-deploy.md) | A model change did not take effect; you need the import, deactivate and activate cycle, the composite-key rules, downtime, moving a model between orgs, or writing models from a script. |
+| [`size-and-limits.md`](size-and-limits.md) | A save fails with "size limit for this constraint model", or before importing a large catalog into CML: the org-value limit, the save-path-only check, other limits, how to stay under. |
+| [`configurator-behavior.md`](configurator-behavior.md) | A rule is correct but the configurator or Place behaves differently: clear-on-hide, productField rules, PST defaults and validation, error logs, triggers. |
+| [`computed-attribute-and-setup.md`](computed-attribute-and-setup.md) | A CML-computed value must reach a quote line field, a rule should cover a whole classification, or a new test product must reach Configure. |
+| [`tooling.md`](tooling.md) | You want to check model size, push a model, or scaffold a test classification, products and model from a spec (`scripts/constraint_models/cml_tool.py`). |
+| [`ramp-groups.md`](ramp-groups.md) | A group-ramp quote must obey a constraint model. |
+| [`quantities-from-attributes.md`](quantities-from-attributes.md) | A model must set component quantities from answers on the bundle (per unit, per N rounded up, zero unless chosen, chained derivations), with `@(split = false)`, `maxRelationSize`, rounding, `parent()`, exclusions, cross-line `Quote` checks, amendments, `Info` messages and headless testing. Read it before writing `ceil()`, `/` or `^` in CML. |
+| [`cml-examples.md`](cml-examples.md) | You know what a model must do and want the nearest 264 dev-guide example (rules, annotations, core and business examples), or you need a configuration code derived from the selected components. |
 
 ---
 
@@ -414,24 +250,19 @@ Salesforce documents the requirement:
 
 ### Add a product to a configurable bundle
 
-Worked example — adding `QB-CMT-TKN-BND` to `QB-COMPLETE` in the `QuantumBitBundle` and
-`QuantumBitComplete` models. Substitute your own model and product; the shape is the same
+Worked example — adding `QB-CMT-TKN-BND` to `QB-COMPLETE` in the `QuantumBitBundle` model. Substitute your own model and product; the shape is the same
 for any vertical.
 
 ```bash
 # 1. Confirm the PRC row exists and note its Sequence (here: 25)
 grep QB-CMT-TKN-BND datasets/sfdmu/qb/en-US/qb-pcm/ProductRelatedComponent.csv
 
-# 2. Edit the BLOB (not the .cml): add a relation and a type next to the siblings
+# 2. Edit the dataset BLOB: add a relation and a type next to the siblings
 #      relation quantumbitdatabasetokencommitbounded : QuantumBitDatabaseTokenCommitBounded;
 #      type     QuantumBitDatabaseTokenCommitBounded : LineItem;
 
-# 3. Re-sync the reference copy
-cp datasets/constraints/qb/QuantumBitBundle/blobs/ESDV_QuantumBitBundle_V1.ffxblob \
-   scripts/cml/QuantumBitBundle.cml
-
-# 4. Add Product2 + both ESC rows (Type and Port), reusing Sequence 25 on the PRC row
-# 5. Dry run, then deactivate -> import -> activate (above)
+# 3. Add Product2 + both ESC rows (Type and Port), reusing Sequence 25 on the PRC row
+# 4. Validate the shipped blob, then deactivate -> import -> activate (above)
 ```
 
 ### Read the deployed model back out of an org
@@ -441,7 +272,7 @@ URL=$(sf data query --use-tooling-api --target-org <sf_alias_or_username> \
   -q "SELECT ConstraintModel FROM ExpressionSetDefinitionVersion WHERE DeveloperName='QuantumBitBundle_V1'" \
   --json | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['records'][0]['ConstraintModel'])")
 INST=$(sf org display --target-org <sf_alias_or_username> --json | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['instanceUrl'])")
-TOK=$(sf org display --target-org <sf_alias_or_username> --json | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['accessToken'])")
+TOK=$(sf org auth show-access-token --target-org <sf_alias_or_username> --json | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['accessToken'])")  # sf org display redacts it
 curl -s -H "Authorization: Bearer $TOK" "$INST$URL" | grep "TokenCommitBounded"
 ```
 
@@ -451,21 +282,26 @@ curl -s -H "Authorization: Bearer $TOK" "$INST$URL" | grep "TokenCommitBounded"
 
 Before calling a constraint-model change done:
 
-1. `cci task run validate_cml -o cml_dir scripts/cml -o data_dir <dir>` → **0 errors**
-   (warnings are noisy and largely pre-existing; the error count is the signal).
-2. Blob and reference `.cml` byte-identical — **only for a model that ships one**
-   (`QuantumBitPCM` does not): `diff -q <blob> scripts/cml/<Model>.cml`. A model with no
-   reference copy skips this check; the blob is the artifact, so its absence is not a
-   failure.
+1. `cci task run validate_cml -o data_dirs <dir>[,<dir>…]` → **0 errors** (an error now
+   fails the task). This checks each dir's shipped `.ffxblob`, the exact file `import_cml`
+   uploads, against its own ESC rows (warnings are largely
+   pre-existing; the error count is the signal).
+2. Check the shipped blob directly; there is no reference-copy sync step.
 3. Dry-run import resolves your new rows to **real org Ids**, and you queried those Ids
    back to confirm they are the records you meant — not just that something resolved.
+   A dry run can't do this for a model the org doesn't have yet: it creates no
+   `ExpressionSet`, so it stops at "Could not find ExpressionSetDefinitionVersion for
+   <name>" before resolving any row (measured 2026-11-11, fresh 264 `ent-sb0` scratch org).
+   The task logs that at error level and returns without raising
+   (`tasks/rlm_cml.py`), so read the log, not the exit code. For a new model the first
+   import is a real run: read its resolution warnings, then query the ESC rows
+   (check 6).
 4. Deactivate → import → activate actually run, in that order.
 5. `ConstraintModel` reads back with your change in it (recipe above). Note what this
    does **not** prove: `import_cml` writes that same field, so it confirms the upload was
    stored and nothing more. It cannot distinguish "stored" from "deployed".
 6. Diff the **expected** set against the org rather than listing what is there — and
-   **scope the query to the model you changed**. Models deliberately share most tags
-   (Bundle is a graft of Complete plus PCM), so an unscoped query lets a tag missing from
+   **scope the query to the model you changed**. Model tags can overlap, so an unscoped query lets a tag missing from
    one model be masked by another model's row:
    ```bash
    sf data query --target-org <sf_alias_or_username> -q "
@@ -476,45 +312,38 @@ Before calling a constraint-model change done:
    then assert every product you expect has **both** a `Type` and a `Port` row.
 7. **Exercise the configuration rules.** This is what proves the runtime model was
    rebuilt — nothing above distinguishes a deployed model from a stored one. It does
-   **not** require the UI: activation only flips `IsActive`, and the model is compiled
-   when config rules run, so POSTing the Product Configurator `configure` action with
-   `executeConfigurationRules: true` against a quote line that uses the model exercises
-   the same path headlessly. A valid model returns `success: true`,
-   `solverStatus: "success"`, `errors: []`; an invalid one returns `Model '…' is invalid`.
-   Full recipe: `datasets/constraints/README.md` → *Validating the combined model
-   (headless)*.
+   **not** require the UI: POSTing the Product Configurator `configure` action with
+   `executeConfigurationRules: true` against a quote line that uses the model runs the
+   solver's current model headlessly. To prove a specific change, make it observable (for
+   example a `message(true, "<marker>", "warning")` rule) and look for it in the response's
+   `messages`. A valid configuration returns `success: true`,
+   `solverStatus: "success"`, `errors: []`, and no `RevenueTransactionErrorLog` row on the
+   quote carries a constraint's failure message; an invalid model returns `Model '…' is invalid`. A
+   configuration the rules reject can still return `success: true`, with its message only
+   in the error log: read both, as in
+   [quantities-from-attributes.md → Reading a result](quantities-from-attributes.md#reading-a-result).
+   Full recipe: [Runtime verification](../../../datasets/constraints/README.md#runtime-verification).
 
 ---
 
 ## Known gaps
 
-- **`manage_expression_sets` rejects `--org`** and runs against the default org. One
-  instance of a repo-wide problem (102 of 193 custom tasks). `import_cml`, `export_cml`
-  and `validate_cml`'s siblings do accept it.
-- **`validate_cml`'s warning stream is not clean enough to gate on** — it emitted ~1,779
-  warnings against the QuantumBit models at the time of writing, nearly all pre-existing
-  "missing type association for leaf type". Treat the **error** count as the signal and
-  check the warning count against a known-good baseline for the models you are touching.
-- **A standalone `import_cml` never cycles the version.** `prepare_constraints` covers
-  this at steps 11-12, but shipping a model change usually means running `import_cml` on
-  its own — where the upload lands and nothing redeploys. There is no single task that
-  does import-and-cycle.
-- **No *passive* signal distinguishes "stored" from "deployed".** `ConstraintModel` is the
-  upload field, so no query tells you the runtime rebuilt — you have to make the engine
-  run. The configurator `configure` POST does that headlessly (see Validation check 7), so
-  this is a gap in observability, not in automation: there is no status field to watch,
-  but there is no need for a browser either.
-- **`import_cml` still half-applies on failure** — but it no longer hides it.
-  `create_record()` runs inline per row, so a failure leaves the rows that already resolved
-  in place while the delete-old-rows step is skipped — "a mix of old and new constraints",
-  in the task's own words. Both failure modes now raise (outside `dry_run`), and neither
-  uploads the blob, so a partial ESC set can no longer ship under a model that references
-  rows which never landed.
-  A **clean** rerun clears the mix (the snapshot is retaken each run, so the delete on a
-  clean pass removes the partial rows too); a rerun that fails again layers another partial
-  generation. What remains unfixed is the half-apply itself: the writes are not staged, so a
-  failure still leaves the org changed. Staging them (collect payloads, insert at the end,
-  or roll back what was created) is the real fix. See
-  [The four records a bundle member needs](#the-four-records-a-bundle-member-needs) →
-  *Sequence is part of the composite key* for the full table.
+- **`validate_cml`'s warning stream is not clean enough to gate on.** Treat the **error**
+  count as the signal and compare warnings against a known-good baseline. The validator
+  reads any `<identifier> =` or `<identifier> ==` on a declaration, `constraint` or
+  `message` line as an annotation key (`ANNOTATION_KEY_RE` in `tasks/rlm_cml.py`), so
+  `int plots = [1..120];` warns "Unsupported annotation 'plots'". Models with such warnings
+  imported, activated and ran on fresh 264 `ent-sb0` scratch orgs. A virtual `Quote`
+  container also draws "Missing port association" and "Missing type association"; its
+  relations have no `Port` by design.
+- **A standalone `import_cml` never cycles the version**; `prepare_constraints` does
+  (steps 9-10), and `cml_tool.py push` does for one file ([tooling.md](tooling.md)).
+  Never write back text read from the constraint-version GET: it is HTML-escaped.
+- **No passive signal distinguishes "stored" from "deployed".** Run a configurator
+  `configure` POST (Validation check 7).
+- **`import_cml` still half-applies on failure.** Both failure modes raise (outside
+  `dry_run`) and neither uploads the blob, but rows already created stay. A clean rerun
+  clears the mix; a failing rerun layers another partial generation. Staging the writes is
+  the real fix.
 - **The builder's `Sync` button is uninvestigated.**
+- **Unmeasured items** are tagged `[Open]` in the sub-files.
