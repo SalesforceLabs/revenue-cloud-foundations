@@ -240,6 +240,16 @@ order where practical:
 Use imperative wording. Prefer concise tables and short examples over long
 narrative. Keep detailed reference material in linked sub-files.
 
+### Source tags and open items
+
+Tag a claim about product behavior with its source, adding a parameter where it helps. The
+common tags are `[Help: <article>]`, `[Dev guide: <page>]`, `[Repo: <path>]`,
+`[Measured: <date>, <release>, <org shape>]`, `[Platform behaviour, traced]` and `[inferred]`;
+other source names follow the same pattern.
+When a claim is not settled, add `[Open: <the check that would settle it>]`. If a live check
+ran, first state what it showed with a `[Measured: …]` tag. List every open item with
+`rg -n '\[Open:' .cursor/skills`.
+
 ---
 
 ## Progressive Disclosure: When to Split Sub-Files
@@ -294,7 +304,10 @@ rule.
 
 Update `AGENTS.md` for:
 
-- New top-level skill rows in **AI Agent Skill Index**.
+- A new top-level skill: add its **name** to its area in the **AI Agent Skill Index**
+  list. Names only; the "I need to..." intent lives in the router row in
+  `.cursor/skills/README.md`. `analyze_agent_tooling.py check` (skill index parity)
+  fails when either list is missing a skill.
 - A new *directory* of helper scripts, as one row in **Script Reference** naming
   the owning skill — never the individual commands.
 - New universal safety guards or project-wide conventions.
@@ -344,80 +357,24 @@ canonical index.
 
 ## Cursor Rules for File-Pattern Injection
 
-Add a Cursor rule when all of these are true:
+<a name="cursor-rules-for-file-pattern-injection"></a>
 
-1. The guidance is useful exactly when editing a predictable file pattern.
-2. Forgetting the guidance commonly causes review churn or unsafe changes.
-3. The rule can be short and point to a canonical skill or `AGENTS.md` section.
-4. Non-Cursor agents have an equivalent readable source.
-
-Create `.cursor/rules/<topic>.mdc` with frontmatter like:
-
-```yaml
----
-description: Short reminder for the rule picker
-globs:
-  - path/or/glob/**/*.ext
-alwaysApply: false
----
-```
-
-Then include:
-
-- A short heading.
-- 3-6 quick checks.
-- A link to the canonical skill or `AGENTS.md` section.
-
-After adding a rule:
-
-1. Add it to the `.cursor/skills/README.md` File-Specific Rules table, which is
-   the canonical list. `AGENTS.md` points at it and needs no edit.
-2. Confirm it does not replace the skill; it should only route or remind.
+Moved to [`cursor-rules-and-consumption.md`](cursor-rules-and-consumption.md#cursor-rules-for-file-pattern-injection): authoring a Cursor rule that injects a skill by file pattern.
 
 ---
 
 ## Testing Non-Cursor Consumption
 
-Run these checks before committing a new or materially changed skill:
+<a name="testing-non-cursor-consumption"></a>
 
-Run `python scripts/ai/analyze_agent_tooling.py check` first. It gates discovery
-metadata, native link targets/Git modes, local navigation file targets and the
-root byte ceiling alongside the existing baseline checks. Stage new symlinks
-before checking their Git modes. See [scope and exclusions](../../../scripts/ai/README.md)
-for link syntax and private-reference handling. Static checks complement the
-client smoke tests below; they do not establish native client discovery.
-
-
-1. **Discovery from repository entry points**
-   - Parse the entry point's YAML frontmatter. Check that `name` matches the
-     directory and that both fields meet the constraints above. Read the
-     description alone to confirm it identifies when to choose this skill.
-   - For a **top-level skill**: confirm `AGENTS.md` Skill Index lists it.
-   - For a **sub-file**: confirm the parent `SKILL.md` describes it. That is the
-     only registry — `AGENTS.md` deliberately has no second-level index, so a
-     sub-file its parent omits cannot be found from any entry point. This is
-     enforced: `python scripts/ai/analyze_agent_tooling.py check` fails on any
-     sub-file its parent does not name.
-   - Confirm `.cursor/skills/README.md` lists top-level skills.
-   - Confirm both native discovery link sets match the canonical skill
-     directories and resolve to them, including their supporting files.
-   - Confirm `.github/copilot-instructions.md` still points agents to
-     `AGENTS.md` and `.cursor/skills/*/SKILL.md`.
-2. **Manifest resolution**
-   - Run `python scripts/ai/skill_manifest.py --check` when the manifest changes.
-   - Run `python scripts/ai/skill_manifest.py --list-skills foundations` and
-     confirm the new skill appears when it is manifest-registered.
-3. **Plain-file readability**
-   - Open the skill with `sed -n '1,160p' .cursor/skills/<name>/SKILL.md` and
-     confirm a non-Cursor agent can understand the entry conditions, DO NOT
-     rules, examples, and validation checks without hidden Cursor context.
-4. **Rule parity**
-   - If a Cursor rule was added, confirm the rule points to the skill and the
-     same guidance is available outside Cursor.
-5. **Doc consistency**
-   - Follow `.cursor/skills/doc-consistency/SKILL.md` before PR.
+Moved to [`cursor-rules-and-consumption.md`](cursor-rules-and-consumption.md#testing-non-cursor-consumption): testing that a non-Cursor tool consumes the skill.
 
 ---
+
+## Sub-files
+
+- [`cursor-rules-and-consumption.md`](cursor-rules-and-consumption.md): read when adding a Cursor rule that
+  injects a skill by file pattern, or when testing that a non-Cursor tool consumes a skill.
 
 ## Examples
 
@@ -431,7 +388,7 @@ Do:
 2. Include Quick Rules, DO NOT, Entry Conditions, Examples, and Validation
    Checks.
 3. Add a Skill Router row in `.cursor/skills/README.md`.
-4. Add an AI Agent Skill Index row in `AGENTS.md`.
+4. Add the skill's name to its area in the `AGENTS.md` AI Agent Skill Index.
 5. Add a manifest entry if PMOS or cross-repo consumers should discover it.
 6. Run validation checks and commit all touched files together.
 
@@ -467,13 +424,17 @@ For skill-authoring changes, run the applicable checks:
 ```bash
 python scripts/ai/skill_manifest.py --check
 python scripts/ai/skill_manifest.py --list-skills foundations
+python scripts/ai/check_skill_staleness.py
 python scripts/validate_sfdmu_v5_datasets.py
 ```
 
 Also review:
 
+- `check_skill_staleness.py` findings: repoint stale `docs/salesforce/<N>/` links, re-verify or
+  mark older pins `not re-verified`, fix Help ids; `<!-- staleness: allow -->` (one line) only
+  for a deliberate older-release citation.
 - `git diff --stat` for unintended generated or runtime files.
-- `AGENTS.md` Skill Index and Script Reference tables, plus `wc -c AGENTS.md`
+- `AGENTS.md` Skill Index list and Script Reference table, plus `wc -c AGENTS.md`
   against the 25,000-byte repository ceiling; check a fresh client session for
   truncation after changing root instructions.
 - `.cursor/skills/README.md` Skill Router and File-Specific Rules tables.

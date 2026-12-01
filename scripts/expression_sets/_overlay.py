@@ -24,6 +24,7 @@ configures handlers.
 """
 
 import logging
+from ._guards import select_version
 from ._schema import existing_step_differences
 from copy import deepcopy
 from typing import List, Optional
@@ -75,7 +76,7 @@ def overlay_labels(overlay: dict) -> dict:
 
       * a top-level ``"labels": {"StepName": "Readable Label"}`` block (canonical,
         same shape as ``relabel_expression_set.py --labels-file``), and/or
-      * a ``"label"`` field on an individual ``addSteps`` entry (self-describing —
+      * a ``"label"`` field on an individual ``addSteps`` or ``updateSteps`` entry (self-describing —
         travels with a sliced step; stripped from the Connect send by
         :data:`OVERLAY_ONLY_STEP_KEYS`).
 
@@ -87,9 +88,10 @@ def overlay_labels(overlay: dict) -> dict:
     top = overlay.get("labels")
     if isinstance(top, dict):
         out.update({k: v for k, v in top.items() if isinstance(v, str)})
-    for step in overlay.get("addSteps", []) or []:
-        if isinstance(step, dict) and isinstance(step.get("label"), str) and step.get("name"):
-            out[step["name"]] = step["label"]
+    for operation in ("addSteps", "updateSteps"):
+        for step in overlay.get(operation, []) or []:
+            if isinstance(step, dict) and isinstance(step.get("label"), str) and step.get("name"):
+                out[step["name"]] = step["label"]
     return out
 
 
@@ -99,15 +101,18 @@ def overlay_labels(overlay: dict) -> dict:
 
 
 def find_version(
-    versions: list, version_api_name: Optional[str], *, error_cls=OverlayError
+    versions: list, version_api_name: Optional[str], *,
+    version_number: Optional[int] = None, error_cls=OverlayError,
 ) -> dict:
-    """Return the target version block (by apiName, else the first version)."""
-    if version_api_name:
-        for v in versions:
-            if v.get("apiName") == version_api_name:
-                return v
-        raise error_cls(f"Version '{version_api_name}' not found in definition.")
-    return versions[0]
+    """Return the target version block: by ``version_number`` (the GET's apiName
+    can be a stale clone name), then ``apiName``; a one-version definition gives its
+    only version. Several and nothing matching raises: never the first."""
+    version = select_version(versions, version_api_name, version_number)
+    if version is None:
+        raise error_cls(
+            f"Version '{version_api_name}' not found in definition." if version_api_name
+            else f"Definition has {len(versions)} versions; name the target version.")
+    return version
 
 
 def find_step_sequence(steps: list, name: str, *, error_cls=OverlayError) -> int:
@@ -250,6 +255,8 @@ def add_steps(steps: list, to_add: list, *, logger=None, error_cls=OverlayError)
 def update_steps(steps: list, to_update: list, *, logger=None, error_cls=OverlayError) -> list:
     for update_def in to_update:
         name = update_def["name"]
+        if "placement" in update_def:
+            raise error_cls(f"updateSteps target '{name}' cannot use placement; use reorderSteps.")
         target = next((s for s in steps if s.get("name") == name), None)
         if not target:
             # Raise rather than warn-and-continue: a missing target means the
@@ -257,7 +264,7 @@ def update_steps(steps: list, to_update: list, *, logger=None, error_cls=Overlay
             # reported as success. Fail loudly so a typo'd name is caught.
             raise error_cls(f"updateSteps target '{name}' not found in the definition.")
         for key, value in update_def.items():
-            if key == "name":
+            if key in ("name", "label"):
                 continue
             target[key] = value
         _log(logger, "info", "Updated step '%s'.", name)
@@ -325,12 +332,14 @@ def apply_overlay(
     overlay: dict,
     *,
     version_api_name: Optional[str] = None,
+    version_number: Optional[int] = None,
     logger=None,
     error_cls=OverlayError,
 ) -> dict:
     """Apply overlay transformations to a definition. Returns a modified copy.
 
-    ``version_api_name`` selects the version to mutate (default: the first). The
+    ``version_number`` / ``version_api_name`` select the version to mutate
+    (:func:`find_version`; a one-version definition needs neither). The
     order of operations mirrors the CCI task exactly: removeSteps → addSteps →
     updateSteps → reorderSteps, then removeVariables → addVariables.
     """
@@ -339,7 +348,8 @@ def apply_overlay(
     if not versions:
         raise error_cls("Expression set has no versions to modify.")
 
-    version = find_version(versions, version_api_name, error_cls=error_cls)
+    version = find_version(versions, version_api_name, version_number=version_number,
+                           error_cls=error_cls)
     steps = version.get("steps", [])
     variables = version.get("variables", [])
 

@@ -48,15 +48,15 @@ in `.cursor/skills/revenue-cloud-data-model/SKILL.md`. Both are gated by
 
 | Domain | File | Entities | Purpose |
 |--------|------|---------|---------|
-| PCM | `pcm.mermaid` | 11 | Product definitions, attributes, classifications |
-| Pricing | `pricing.mermaid` | 26 | Price books and pricing strategy |
+| PCM | `pcm.mermaid` | 33 | Product definitions, attributes, classifications |
+| Pricing | `pricing.mermaid` | 27 | Price books and pricing strategy |
 | Rate Management | `rate-management.mermaid` | 11 | Rate cards and rating rules |
 | Configurator | `configurator.mermaid` | 4 | Product configuration flows |
-| Transaction Management | `transaction-management.mermaid` | 44 | Orders, assets, quotes, contracts |
-| DRO | `dro.mermaid` | 29 | Dynamic revenue orchestration engine |
-| Usage Management | `usage-management.mermaid` | 24 | Usage grants, tracking, policies |
+| Transaction Management | `transaction-management.mermaid` | 60 | Orders, assets, quotes, contracts |
+| DRO | `dro.mermaid` | 32 | Dynamic revenue orchestration engine |
+| Usage Management | `usage-management.mermaid` | 23 | Usage grants, tracking, policies |
 | Billing | `billing.mermaid` | 72 | Invoicing, payments, tax, GL integration |
-| Approvals | `approvals.mermaid` | 1 | Approval workflow submissions |
+| Approvals | `approvals.mermaid` | 3 | Approval workflow submissions |
 
 ## Legend
 
@@ -84,7 +84,7 @@ Each domain has a distinct color for easy visual identification:
 
 ### "Which objects reference Product2?"
 
-Open `revenue-cloud-erd.html`, search for "Product2", and observe all connected nodes.
+Open `revenue-cloud-erd.html`, search for "Product2", and observe all connected nodes. Search for `DocumentTemplate` or `DocumentClause` to explore the Contracts CLM extension in the same viewer.
 
 ### "What are all the billing-related objects?"
 
@@ -106,7 +106,7 @@ If `erd-data.json` changes, regenerate the HTML viewer:
 python3 scripts/erd/build_erds.py
 ```
 
-This rebuilds `revenue-cloud-erd.html` from current `erd-data.json` data. The Mermaid `.mermaid` files are relationship-focused summaries that may need manual updates if domain structure shifts significantly.
+This rebuilds `revenue-cloud-erd.html` from `erd-data.json` plus the optional `contracts-erd-data.json` extension. The Revenue Cloud baseline remains separate from the CLM schema snapshot. The Mermaid `.mermaid` files are relationship-focused summaries that may need manual updates if domain structure shifts significantly.
 
 To refresh `erd-data.json` itself against a fresh org or new release, see `.cursor/skills/schema-validation/SKILL.md` for the full workflow.
 

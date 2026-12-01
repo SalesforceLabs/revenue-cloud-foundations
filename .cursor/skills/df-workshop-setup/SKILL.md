@@ -31,7 +31,9 @@ exercise guide for any other release (see **Discovery**).
 2. **Quotes are replayed, never DML'd.** Re-create each quote through Place Sales
    Transaction (`POST /connect/rev/sales-transaction/actions/place`) so the
    platform generates and prices line items, attributes, and ramp segments.
-   Direct `QuoteLineItem` DML is rejected/inconsistent for TermDefined products.
+   Direct `QuoteLineItem` DML gives un-priced, inconsistent lines; a TermDefined line whose
+   billing frequency differs from the pricing term needs a treatment on either route
+   ([billing-setup](../billing-setup/SKILL.md) item 3).
 3. **Build ramps the platform way.** Place the primary (Year-1) segment, then
    **Create Ramp Deal**
    (`POST /connect/revenue-management/sales-transaction-contexts/{lineId}/actions/ramp-deal-create`,
@@ -46,8 +48,8 @@ exercise guide for any other release (see **Discovery**).
 5. **Verify by query — never enable features to test the template org.** See
    **DO NOT**. Confirm bucket-C economics + bucket-B state with SOQL; run live
    Coworker/Data-Cloud exercises only on a **separate disposable clone**.
-6. **Everything ships through a feature branch + PR.** Never commit to `264` /
-   `main` / `release/*`. Credentials from the Slack canvas are never committed.
+6. **Everything ships through a feature branch + PR.** Never commit to `main` /
+   `preview/*` / `release/*`. Credentials from the Slack canvas are never committed.
 
 ## DO NOT
 
@@ -74,7 +76,7 @@ exercise guide for any other release (see **Discovery**).
 | Capture new workshop drift from the working org into the replay spec | Yes |
 | Confirm a clone is complete before it is templated (TrialForce/OrgFarm) | Yes — the verify-by-query audit |
 | Generic SFDMU data plan (not the workshop) | No → `sfdmu-data-plans/SKILL.md` |
-| Ramp-quote demo outside the workshop | No → ramp-demo-kit (artifacts) / `usage-consumption` |
+| Ramp-quote demo outside the workshop | No → `ramped-quotes` / `usage-consumption` |
 | Add/CRUD a pricing Expression Set (e.g. deactivate a procedure) | Use `expression-sets/SKILL.md` for the mechanism; this skill only decides *whether* to |
 
 ## Discovery — find the current release's drift set
@@ -159,7 +161,7 @@ sf data query --target-org <clone> -q "SELECT Name, LineItemCount, CalculationSt
 # ramp segments per ramp quote
 sf data query --target-org <clone> -q "SELECT SegmentName, IsPrimarySegment, Quantity, Discount, TotalPrice, RampIdentifier FROM QuoteLineItem WHERE Quote.Name='<ramp quote>' ORDER BY StartDate"
 # configured attributes on the attribute-bearing quote
-sf data query --target-org <clone> -q "SELECT COUNT() FROM QuoteLineItemAttribute WHERE QuoteLineItem.Quote.Name='<quote>'"
+sf data query --target-org <clone> -q "SELECT COUNT() FROM QuoteLineItemAttribute WHERE QuoteLineItemId IN (SELECT Id FROM QuoteLineItem WHERE Quote.Name='<quote>')"
 # anchors (include Pricebook2 — opps must carry their pricebook lookup for quoting/Coworker context)
 sf data query --target-org <clone> -q "SELECT Name, Account.Name, Amount, StageName, Pricebook2.Name FROM Opportunity WHERE Name IN (...)"
 # bucket B: perm-set assignment + no active DefaultPricing procedure that breaks orders

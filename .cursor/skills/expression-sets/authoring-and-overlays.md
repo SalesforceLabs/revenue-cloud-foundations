@@ -55,6 +55,52 @@ python scripts/expression_sets/export_expression_set_overlay.py --target-org <sf
 See the toolkit guide’s [existing-step and read-back rules](../../../scripts/expression_sets/README.md#existing-steps-and-verification)
 for `addSteps` replay, `updateSteps` edits, and verification shared by the CLI and CCI task.
 
+In a formula step, a `type: Formula` parameter whose value was only a context tag (no
+operator) read back as `type: Parameter`. The read-back compares `type`, so it failed after a
+successful PATCH and left the version deactivated [Measured: 2026-11-16, 264, scratch]. Send a
+bare tag as `type: Parameter` instead. To recover, read the verify error: if it
+lists only `.type` paths on those parameters, reactivate with
+`activate_expression_set.py --target-org <sf_alias> --expression-set <name> --version
+<version_api_name> --activate --confirm`. A failed verify skips the label restore, so also
+restore the step labels (README → *Labels are Connect-clobbered*).
+
+### Toolkit failures measured on 264
+
+- Two expression-set creates in parallel failed `INTERNAL_ERROR` (one observation); run them one at a time.
+- An overlay whose two matrix steps used the same input name with different decision-table types failed "Specify a valid data type for the TermYears variable." and left the clone version inactive.
+- The label-restore step of `apply_expression_set_overlay.py` failed on a Price Adjustment Matrix step whose input names end in `__c` ("ClimateZone__c isn't a valid variable name"), after the overlay itself had applied and activated.
+
+[Measured: 2026-11-29, 264, fresh scratch]
+
+### Several overlays on one procedure: merge locally, import once
+
+Applying overlays one after another to the same procedure is not reliable. On a clone of the
+default pricing procedure that already carried one applied overlay, applying a second with
+`apply_expression_set_overlay.py --confirm` failed at the Connect PATCH with
+`JSON_PARSER_ERROR: Unexpected end-of-input in null at [line:1, column:3]`. As designed for a
+failed PATCH, the tool left the version **deactivated** (see SKILL.md → *Mutation lifecycle*)
+[Measured: 2026-11-11, 264, fresh `ent-sb0` scratch org]. The cause was not isolated: the
+tool's simulated merge reported no errors, and the same overlays merged locally imported cleanly.
+
+What worked, on every run whose overlays were valid, in two fresh 264 `ent-sb0` scratch
+orgs [Measured: 2026-11-11]:
+
+1. Export the procedure import-ready (`export_expression_set.py --for-import --out <file>`).
+   To build a new procedure rather than replace the exported one (the shipped procedure stays
+   untouched, SKILL.md → Quick Rules), rename
+   it before merging: the top-level `apiName`, the top-level `name` and the version `apiName`
+   (SKILL.md → DO NOT); the measured build did that.
+2. Apply every overlay to that JSON locally, in order, with `apply_overlay()` from
+   `scripts/expression_sets/_overlay.py` (the merge the CLI uses, which mirrors the CCI task's),
+   passing the version API name (the new one if you renamed).
+3. Import it once with `import_expression_set.py --input-file <file>` (preview, then `--confirm`),
+   which replaces the existing procedure in place, or creates it under a new name. The import
+   runs the offline validator before it writes, but the platform can still refuse a step's
+   content: a parameter it rejects failed a create in the measured build.
+
+This also recovers a version a failed PATCH left inactive: re-import a known-good merged
+definition before reactivating it.
+
 ### Top-level vs child steps are sliced differently
 
 | | Top-level step | Child step |
@@ -145,7 +191,7 @@ INVALID_INPUT: A context variable with the name '<Name>' already exists.
 carry. Rule of thumb: if a name appears as a step's `output` param, it belongs
 **only** to that step, not to `addVariables`.
 
-`validate_overlay` now enforces this: any `addVariables[].name` that collides
+`validate_overlay` enforces this: any `addVariables[].name` that collides
 with an `addSteps` step-output variable is a hard error, caught at authoring
 time instead of at apply. (This is one of the deliberate divergences the toolkit
 copy of the validator, `scripts/expression_sets/_schema.py`, carries over the
@@ -153,89 +199,42 @@ frozen `tasks/` copy.)
 
 ---
 
-## Step ordering — no `FormulaBasedPricing` after the aggregate/DDS/rounding tail
+## Pricing procedures — element ordering lives in the pricing-procedures skill
 
-The pricing procedure ends with a fixed tail block — Discount Distribution
-Service (`DiscountDistributionService`), the `GroupingAndAggregatePricing`
-aggregate steps, and Rounding Rules. A `FormulaBasedPricing` step placed **after**
-that block is rejected, and the error message is **misleading** — it names DDS,
-not your formula step:
+Overlays on a **pricing** procedure must respect cross-element ordering rules the
+engine enforces or depends on: no step other than Aggregate Price or Rounding Values
+after DDS, in a procedure that has one (rejected with a misleading DDS error), aggregates
+pinned after `DiscountDistributionService`, stale hydrated operands before the
+tail, the pre-DDS line margin vs post-DDS header total caveat, and dropped
+producer steps leaving their context mapping inert. Those rules, with the
+evidence, live in
+[`../pricing-procedures/procedure-anatomy-and-ordering.md`](../pricing-procedures/procedure-anatomy-and-ordering.md);
+per-element configuration lives in `../pricing-procedures/elements/`.
 
-```
-INVALID_INPUT: You can add the Discount Distribution Service element only
-before the Rounding Rules and Aggregate elements …
-```
+---
 
-The real cause is ordering: a header-scope formula that depends on aggregate
-outputs cannot sit after the aggregate/rounding tail. Two consequences for
-authoring an overlay that adds a formula computed *from* aggregate results:
+## Conditional assignments — reset every line first
 
-- Place `GroupingAndAggregatePricing` (SUM) steps with `afterStep` anchored to
-  the **last existing aggregation** — they slot into the aggregate band cleanly.
-- A `FormulaBasedPricing` step that consumes those aggregate outputs has **no
-  slot that is both accepted *and* fed fresh operands**. This is subtler than
-  "can't add a header-scope formula step" — you **can**: a top-level (no
-  `parentStep`) `FormulaBasedPricing` step placed **before** the DDS/aggregate
-  tail is accepted and does write to the record (live-proven with a manual
-  `TotalMarginAmount__c / TotalAmount → TotalMarginPercent__c` step positioned
-  just before DDS). But **before** the aggregates its operands still hold the
-  values **hydrated from the record at the start of the reprice** — i.e. *last*
-  reprice's numbers — so the formula lags one full reprice cycle (looks
-  ~right on an unchanged quote, visibly off after any change). **After** the
-  aggregates, where the operands are fresh, the tail barrier rejects it. So an
-  in-engine header-scope formula rollup on top of aggregates is effectively
-  unusable: compute that value another way (an additional aggregate/derivation
-  step earlier in the graph, or a Salesforce formula field on the record) rather
-  than a trailing formula step.
+Each reprice hydrates a written field's **prior value from the record** before
+the procedure runs. An overlay that assigns a field only inside filtered
+branches (e.g. "discount above X → flag") therefore never clears it: a line
+that stops matching every branch keeps its stale value. Start with an
+unconditional step that resets the field on **every** line, then let the
+branches overwrite it. Order matters — the reset must come before the branches.
 
-**"Can't I just move the aggregates (and the formula) higher?" — no.** The
-aggregate band is pinned *after* `DiscountDistributionService` (DDS) by a real
-data dependency, not merely by convention: DDS **rewrites** the per-line
-`NetUnitPrice` / `ItemNetTotalPrice` that `TotalAmount` sums. Moving the SUM
-above DDS would sum *pre-header-discount* prices → wrong total. And the barrier
-is relative to the aggregate elements, not an absolute position — dragging the
-aggregates up just drags the "no formula after aggregates" barrier up with them.
-So a formula whose operands are post-aggregate header values genuinely has
-nowhere legal to sit *with fresh operands*. (Grounding facts from the 262
-`RLM_DefaultPricingProcedure`: every *shipped* `FormulaBasedPricing` step in it
-is **line-scope** — each has a `parentStep` and runs *before* DDS; every
-`GroupingAndAggregatePricing` step is **SUM-only** on a single line field; and
-there are **no `RoundingValues` steps** at all, despite the error message naming
-Rounding Rules. A **top-level** header-scope `FormulaBasedPricing` step is
-nonetheless *permitted* before the tail — it just reads stale operands there, per
-the point above; the "line-scope only" observation describes what ships, not a
-hard platform constraint.)
+- An empty-string `Constant` assigned to a Text field persists as **null**, so a
+  `""` reset is a real clear, not a blank string.
+- Add the overlay to a shipped procedure in a flow step **after**
+  `activate_and_deploy_expression_sets` and **before** `prepare_procedureplans`.
+  The apply deactivates and reactivates the procedure; doing it before
+  procedure plans are wired to it avoids cascading through those plans.
 
-### Caveat: pre-DDS line margin vs. post-DDS header total
-
-A header cost/margin rollup built from the standard line fields carries a subtle
-base mismatch worth flagging to whoever consumes the numbers. In
-`RLM_DefaultPricingProcedure`, per-line **cost and margin** (`ItemTotalCost__std`,
-`ItemMarginAmount__std`) are computed **before** DDS (in the
-`Calculatecostandmarginforpricedlines` ListGroup), while `TotalAmount` is a
-**post-DDS** aggregate. Consequences for a SUM rollup like this one:
-
-- `SUM(ItemTotalCost__std)` → header total cost is unaffected by DDS (cost isn't
-  touched), so it's always correct.
-- `SUM(ItemMarginAmount__std)` → header total margin **amount** sums *pre-header-
-  discount* line margins. On a quote with a **header discount**, that margin sits
-  on a different base than `TotalAmount` / the booked prices, so a margin **percent**
-  derived from the two would be internally inconsistent. On a quote with **no**
-  header discount the bases coincide and everything ties out.
-
-If a header margin percent is required, prefer a record-level formula field over
-an in-engine step (see the ordering rule above), and be explicit about which base
-it uses.
-
-### Dropping an overlay step leaves its context mapping inert
-
-If you remove a step that *produced* a value which a Context Definition mapping
-persists (as we did with the blocked margin-percent step), the context mapping
-does **not** error — it simply has nothing feeding it, so the field persists as
-**null** on every reprice. Field + FLS + persist binding can all be present and
-the field still never populates. When you drop a producing step, also remove (or
-knowingly accept as inert) the field's context mapping so the schema doesn't
-imply a value that never arrives.
+Worked example: `datasets/expression_set_overlays/approval_flags.json`
+(applied by `prepare_approvals_pricing`). The `RLMApprovalFlagsReset`
+`ListGroup` clears both flag fields on every line, then one `ListGroup` per
+band sets them. That overlay selects "every line" with an
+`IsNull OR IsNotNull` filter on the same field; that is how this example does
+it, not a platform requirement.
 
 ---
 
@@ -252,6 +251,15 @@ other steps keeps the graph structurally valid, but a `ListGroup`/filter that
 selected that element's target subset is now left with nothing computing its
 result, mispricing that scenario with no error.
 
+Measured on a clone of the default pricing procedure (2026-11-26, 264, ent-sb0 harness build):
+an overlay removing both children of a group is refused locally before any write and the version
+stays active; a valid removal (the group plus its two children) applies with a PATCH, a label
+relabel cycle and a final `IsActive=True` readback [Measured]. A removal the server rejects
+(`Assignment` leaves a `SetNetUnitPriceforLastTransactionPricing` as the last step of its
+`ListContainer`, INVALID_INPUT) on a version that was inactive beforehand ends with the version
+still inactive and a loud "not reactivated" banner, never a silently stale or half-active
+version [Measured].
+
 Before removing a step: check what consumes its **outputs** and whether any
 **filter/`ListGroup` selecting its target subset** is left orphaned; if so,
 remove or rewire those too. `trace_expression_set.py --variable <output>` shows
@@ -259,6 +267,9 @@ every consumer of a step's output (the safe-removal view), and `--orphans`
 surfaces consumed-with-no-producer names left behind. Always do removals on a
 **disposable clone** first and inspect the re-exported graph + a functional test
 (e.g. a test repricing) — never judge a removal by "it reactivated."
+For pricing procedures, the removed step's context mapping also goes inert:
+[`../pricing-procedures/procedure-anatomy-and-ordering.md`](../pricing-procedures/procedure-anatomy-and-ordering.md)
+→ *Removing a step leaves its context mapping inert*.
 
 ---
 
@@ -272,3 +283,5 @@ surfaces consumed-with-no-producer names left behind. Always do removals on a
 - Exhaustive object/ID model, schema enums, every error + resolution:
   `docs/references/expression-set-connect-api-reference.md`
 - Worked overlay examples (all three scopes): `SKILL.md` → *Examples*.
+- The shipped overlays, which of them run in the build, and the file format:
+  `datasets/expression_set_overlays/README.md`

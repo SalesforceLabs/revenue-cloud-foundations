@@ -26,7 +26,19 @@ End-user runbook: `docs/guides/usage-consumption-runbook.md`.
 1. **The order is `build asset → record usage → orchestrate`, once per period.**
    Getting this wrong is unrecoverable for that period.
 2. **Book usage into a PAST period.** Drawdown and final rating settle only when a
-   period *completes*; the current period stays open indefinitely.
+   period *completes*. A period is picked up for summarising once its end is less than one
+   day after the run time (and it has started); run the orchestration after that. Running it
+   earlier in the same period (more than about a day before the end) creates nothing, so a demo
+   cannot settle the current period early. No other completion trigger was found
+   [Platform behaviour, traced in part]. The platform's own orchestration and scheduled
+   flow templates are Draft with a one-time schedule, so nothing runs them automatically.
+   This repo's `RLM_OrchestrateUsageManagement` is different: it is deployed Active with a
+   Daily schedule `[Repo: force-app/main/default/flows/RLM_OrchestrateUsageManagement.flow-meta.xml]`,
+   so a scheduled run can close an eligible period on its own. A backdated asset's
+   past periods are eligible as soon as it exists, so record their usage before the next
+   daily run (00:00 UTC); otherwise that run closes them empty, as a first manual pass
+   would (Example 1, step 3) `[inferred]`. Not established: how raw usage is aggregated into the summary, and whether the
+   period dates can be edited.
 3. **Record usage against the ANCHOR asset,** never the commitment. A commitment is
    a rate modifier, not a consumption target.
 4. **Orchestrate several times.** One pass does not settle the pipeline —
@@ -43,7 +55,7 @@ End-user runbook: `docs/guides/usage-consumption-runbook.md`.
 
 ## DO NOT
 
-- **DO NOT** record usage after orchestrating that period — a `UsageSummary` at
+- **DO NOT** record usage after orchestrating that period (by hand or by the daily scheduled run) — a `UsageSummary` at
   `RatableSummaryComplete` / `LiableSummaryComplete` **never reopens**, and the
   journals stay `Pending` forever with no error
 - **DO NOT** expect `clearUsageData.apex` to reopen a closed period. It drains the
@@ -52,17 +64,20 @@ End-user runbook: `docs/guides/usage-consumption-runbook.md`.
   reset and an asset rebuild
 - **DO NOT** assume a freshly sold commitment's rate is live on an org built before
   `Commitment_based_Rate_Adjustment` was added to the `CreateAssetOrderEvent` refresh
-  chain (`RLM_Platform_Event_CreateAssetOrderEvent_Stamp_Asset_Renewal_Info`). It now
-  refreshes on order activation like every other rate table, but on an older org
-  nothing re-syncs it and consumption rates at the undiscounted anchor rate with no
+  chain (`RLM_Platform_Event_CreateAssetOrderEvent_Stamp_Asset_Renewal_Info`). That flow now
+  queues the table's refresh on order activation with the asset and binding-object tables
+  in the chain (it ran as the activating user and refreshed for a non-admin [Measured: 2026-11-18, 264, scratch,
+  one org]; see decision-tables rule 1), but on an older org
+  nothing re-syncs the table and consumption rates at the undiscounted anchor rate with no
   error. Check `LastSyncDate` is after the `AssetRateAdjustment` rows
 - **DO NOT** read a non-zero `UsageRatableSummary.OverageQuantity` as commitment
   exhaustion — on ordinary rows it mirrors `TierQuantity` and means "beyond the
   included allowance"
 - **DO NOT** put a `RatingFrequencyPolicyId` or `UsageAggregationPolicyId` on a
   commitment product's PURP
-- **DO NOT** re-run `qb-rating` / `qb-rates` / `qb-pricing` into an org that already
-  has usage assets — see `sfdmu-data-plans/SKILL.md` → *Reloading a Plan Into a Live
+- **DO NOT** re-run `qb-rates` / `qb-pricing` into an org that already has usage
+  assets (`qb-rating` and `qb-rating-entitlements` match existing rows and delete
+  nothing, so they're safe to reload) — see `sfdmu-data-plans/reload-and-status-objects.md` → *Reloading a Plan Into a Live
   Org*. Load new products surgically instead
 - **DO NOT** infer runtime behaviour from a field description in the dev-guide or
   help snapshot — neither documents drawdown ordering or interaction. Establish it
@@ -80,6 +95,8 @@ End-user runbook: `docs/guides/usage-consumption-runbook.md`.
 | Build an asset that carries usage entitlements | Yes | See [building-usage-assets.md](building-usage-assets.md). |
 | Add or change a commitment / pack / grant product | Yes | Check the PURP shape rule first. |
 | Verify a consumption build, add an invariant | Yes | See [verification.md](verification.md). |
+| Set up usage resources, units, policies, grants (Help-grounded) | Yes | See [usage-setup.md](usage-setup.md). |
+| Choose or configure rate cards, tiers, rating procedures | No | Use [`rate-management`](../rate-management/SKILL.md). |
 | Reset an org or account holding usage data | Yes | Convergent teardown — see below. |
 | Understand a usage object's fields/relationships | Partly | Object reference is `revenue-cloud-data-model/domains/usage.md`. |
 | Generate Quote→Order→**Invoice** demo volume | No | Use `txn-data-harness/SKILL.md`. |
@@ -107,8 +124,10 @@ Each stage is covered below; the two detailed stages have sub-files.
 Usage needs an asset carrying entitlements, and the interesting cases are
 **backdated** so a period has closed. `scripts/build_quote_to_asset.py` produces that
 state reproducibly. Read the sub-file before touching quote creation — it records
-which v67.0 endpoints are gone and why direct `QuoteLineItem` DML fails for
-TermDefined products.
+which v67.0 endpoints are gone and the billing-frequency rule for TermDefined lines
+([billing-setup](../billing-setup/SKILL.md) item 3). Use Place, as the script
+does: direct `QuoteLineItem` DML gives un-priced, inconsistent lines without the derived
+children (`scripts/df_workshop/README.md` → *Why replay, not DML*).
 
 ### 2. Record usage
 
@@ -152,7 +171,7 @@ moment it starts. See `docs/guides/usage-consumption-runbook.md` → *Step 3* fo
 measured timings.
 
 Watch for batch failures rather than assuming success —
-`troubleshooting/SKILL.md` → *Async rating/entitlement batch failed*.
+`troubleshooting/usage-and-billing-errors.md` → *Async rating/entitlement batch failed*.
 
 ### 4. Verify — [verification.md](verification.md)
 
@@ -168,8 +187,10 @@ sf apex run --file scripts/apex/clearUsageData.apex --target-org <alias>   # org
 ```
 
 Per-account, the in-org utility is `RLM_AccountUtilities.delAccountRelatedObjects`
-(permission set `RLM_UtilitiesPermset`, assigned on `quantumbit` and `tso` —
-destructive: it clears the account's transactional records **and** its usage graph).
+(destructive: it clears the account's transactional records **and** its usage graph).
+It is **admin-only**: a user without Modify All Data and View All Data is refused before
+anything is read, and `RLM_UtilitiesPermset` is not what enables it. Detail, delete
+blockers and the junction rule: [usage-operations.md](usage-operations.md).
 
 Both use a **convergent loop** — attempt every object each round, stop when a round
 makes no progress — and both clamp each delete to the transaction's remaining DML
@@ -177,7 +198,8 @@ row budget, reporting a partial teardown rather than throwing. Two consequences
 worth knowing:
 
 - **Re-run until the remaining counts read zero.** A partial teardown is expected on
-  a large graph and is real progress, not a failure.
+  a large graph and is real progress, not a failure. Account Utilities says so on
+  its result screen: a run that stops early asks to be run again.
 - **Usage teardown must sit outside any rollback boundary.** In
   `RLM_AccountUtilities` it deliberately runs *before* the savepoint: inside it, one
   later exception would roll back every usage row removed and the reset could never
@@ -215,11 +237,12 @@ grant; a Pack product *adds* allowance and carries a grant but no commitment pol
 
 Do **not** start by inspecting rates. Check ordering first:
 
-1. Was usage recorded *before* that period was orchestrated? If not, the period is
+1. Was usage recorded *before* that period was orchestrated (including the daily
+   scheduled run of `RLM_OrchestrateUsageManagement`)? If not, the period is
    unrecoverable — pick a different period.
 2. Was `USAGE_DATE` in a **past** period?
-3. Is this the account's *first* orchestration? The first pass closes every past
-   period empty.
+3. Is this the account's *first* orchestration (manual or scheduled)? The first pass
+   closes every past period empty.
 4. Were the journals uploaded to the **anchor**, not the commitment?
 
 Then `python scripts/qb_usage.py report --org <alias>` to see what actually landed.
@@ -266,7 +289,7 @@ progress.
 ## Validation Checks
 
 ```bash
-python tests/test_qb_multicurrency_data.py                  # the 17 offline invariants, no org
+python tests/test_qb_multicurrency_data.py                  # the 18 offline invariants, no org
 python scripts/validate_sfdmu_v5_datasets.py                # plan v5 compliance
 python scripts/ai/check_plan_readme_consistency.py --strict  # plan README ↔ CSVs
 cci task run validate_multicurrency_rates --org <cci-alias> # live design+runtime
@@ -283,6 +306,9 @@ Before a PR that touches usage data or behaviour:
 
 ## Related Skills
 
+- **Rate Management** — `.cursor/skills/rate-management/SKILL.md` (rate cards, rating procedures)
+- **Usage setup** — [usage-setup.md](usage-setup.md)
+- **Operating, resetting and reading usage** — [usage-operations.md](usage-operations.md)
 - **Data model** — `.cursor/skills/revenue-cloud-data-model/domains/usage.md`
 - **SFDMU plans** — `.cursor/skills/sfdmu-data-plans/SKILL.md`
 - **Troubleshooting** — `.cursor/skills/troubleshooting/SKILL.md`

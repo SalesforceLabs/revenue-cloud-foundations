@@ -2,10 +2,11 @@
 #
 # Revenue Cloud Base Foundations — self-contained build environment.
 #
-# Bakes the full local toolchain (Python 3.13 + CumulusCI, Node LTS + Salesforce
-# CLI + SFDMU v5, Robot Framework + headless Chromium) plus a snapshot of the
-# repo and the friendly `rlm` wrapper CLI and a bundled Claude Code agent, so a
-# user who knows nothing about git / cci / sf can connect orgs and build them.
+# Bakes the full local toolchain (Python 3.13 + CumulusCI, Node on the .nvmrc
+# major line + Salesforce CLI + SFDMU v5, Robot Framework + headless Chromium)
+# plus a snapshot of the repo and the friendly `rlm` wrapper CLI and a bundled
+# Claude Code agent, so a user who knows nothing about git / cci / sf can
+# connect orgs and build them.
 #
 # Build (from repo root):   docker build -f docker/Dockerfile -t rlm-base:latest .
 # Run:                      docker/rlm            (host launcher — see docker/README.md)
@@ -15,6 +16,7 @@
 
 FROM python:3.13-slim-bookworm
 
+# The major line pinned in the repo's .nvmrc (tests/test_node_line.py checks they agree).
 ARG NODE_MAJOR=24
 ARG DEBIAN_FRONTEND=noninteractive
 
@@ -23,9 +25,6 @@ ARG DEBIAN_FRONTEND=noninteractive
 # the build-time SFDMU plugin install below.
 #   - Generic UNIX keychain  → store auth as plain JSON under ~/.sfdx (no OS
 #     keyring exists in a headless container).
-#   - SF_TEMP_SHOW_SECRETS    → CCI 4.10.x still parses the access token out of
-#     `sf --json`; the May 2026 redaction change otherwise breaks scratch creation
-#     (see docs/guides/dev-environment-setup.md §6).
 #   - Disable telemetry/auto-update so the CLI never prompts or self-mutates.
 # ---------------------------------------------------------------------------
 ENV LANG=C.UTF-8 \
@@ -38,7 +37,6 @@ ENV LANG=C.UTF-8 \
     CHROME_BIN=/usr/bin/chromium \
     SF_USE_GENERIC_UNIX_KEYCHAIN=true \
     SFDX_USE_GENERIC_UNIX_KEYCHAIN=true \
-    SF_TEMP_SHOW_SECRETS=true \
     SF_DISABLE_TELEMETRY=true \
     SF_DISABLE_AUTOUPDATE=true \
     npm_config_update_notifier=false \
@@ -58,7 +56,7 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*
 
 # ---------------------------------------------------------------------------
-# Node.js LTS → Salesforce CLI (sf) + Claude Code, installed globally.
+# Node → Salesforce CLI (sf) + Claude Code, installed globally.
 # ---------------------------------------------------------------------------
 RUN set -eux; \
     curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | bash -; \
@@ -79,7 +77,7 @@ RUN set -eux; \
 COPY robot/requirements.txt /tmp/robot-requirements.txt
 RUN set -eux; \
     pip install pipx PyYAML; \
-    pipx install cumulusci; \
+    pipx install "cumulusci>=4.10.1"; \
     pipx inject cumulusci "setuptools>=75.4"; \
     pipx inject cumulusci --force -r /tmp/robot-requirements.txt; \
     rm -f /tmp/robot-requirements.txt; \

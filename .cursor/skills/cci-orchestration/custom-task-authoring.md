@@ -5,13 +5,17 @@ live in `tasks/` and are registered in `cumulusci.yml`.
 
 ## Quick Rules
 
-1. Use `BaseTask` unless you need `sf` CLI. For `sf` CLI **against an org** use
-   `SFDXOrgTask` (or `SFDXBaseTask` **plus `salesforce_task = True`**); bare
-   `SFDXBaseTask` is the **no-org** variant and silently drops `--org`.
+1. A task that reads `self.org_config` must have `salesforce_task = True`, or cci
+   rejects `--org`: subclass `BaseSalesforceTask`, or for `sf` CLI use
+   `(SFDXBaseTask, BaseSalesforceTask)`, or set **`salesforce_task = True`** on a
+   `BaseTask` or `SFDXBaseTask` subclass (`--org` but no OAuth refresh; fine when
+   it shells out to `sf` or must not fail before running). Without the flag, plain
+   `BaseTask` and bare `SFDXBaseTask` are for **no-org** tasks only.
+   `tests/test_cci_task_org_option.py` enforces this.
 2. Use `org_config.username` for CLI calls, `access_token` for REST only.
 3. Every task needs `task_options` dict + `_run_task()` method.
 4. Register in `cumulusci.yml` with `group:` and `description:`.
-5. Robot wrappers: `BaseTask` + `subprocess.run(robot_cmd)`.
+5. Robot wrappers: `BaseSalesforceTask` + `subprocess.run(robot_cmd)`.
 
 ## DO NOT
 
@@ -25,10 +29,10 @@ live in `tasks/` and are registered in `cumulusci.yml`.
 
 | Base Class | Import | Use When | Org Required? |
 |------------|--------|----------|---------------|
-| `BaseTask` | `from cumulusci.core.tasks import BaseTask` | Local tasks, Robot wrappers, org API via `self.org_config` | Depends |
+| `BaseTask` | `from cumulusci.core.tasks import BaseTask` | Local tasks that never touch an org | No — leaves `salesforce_task = False` |
 | `SFDXBaseTask` | `from cumulusci.tasks.sfdx import SFDXBaseTask` | `sf` CLI tasks that need **no** org | **No** — its docstring is literally "call the sfdx cli with params and no org"; it leaves `salesforce_task = False` |
-| `SFDXOrgTask` | `from cumulusci.tasks.sfdx import SFDXOrgTask` | `sf` CLI tasks that **do** target an org | Yes — this is the org-aware variant of `SFDXBaseTask` |
-| `BaseSalesforceTask` | `from cumulusci.tasks.salesforce import BaseSalesforceTask` | Deprecated — prefer `BaseTask` | Yes |
+| `SFDXOrgTask` | `from cumulusci.tasks.sfdx import SFDXOrgTask` | **Don't use** — for non-scratch orgs its `_get_env` sets `SF_TARGET_ORG` to the access token | Yes; use `(SFDXBaseTask, BaseSalesforceTask)` instead |
+| `BaseSalesforceTask` | `from cumulusci.tasks.salesforce import BaseSalesforceTask` | Org work via `self.org_config` (REST, Robot wrappers); refreshes the OAuth token first | Yes |
 | `BaseSalesforceApiTask` | `from cumulusci.tasks.salesforce import BaseSalesforceApiTask` | Tasks using CCI's built-in REST client (`self.sf`) | Yes |
 | `AnonymousApexTask` | `from cumulusci.tasks.apex.anon import AnonymousApexTask` | Run an Apex script file (no custom class needed) | Yes |
 | `Deploy` | `from cumulusci.tasks.salesforce import Deploy` | Deploy metadata (no custom class needed) | Yes |
@@ -38,12 +42,12 @@ live in `tasks/` and are registered in `cumulusci.yml`.
 ### Decision tree
 
 1. **No org needed** (local file ops, validation) → `BaseTask`
-2. **Running Robot Framework tests** → `BaseTask` + subprocess Robot
-3. **Calling REST/Connect/Tooling API directly** → `BaseTask` with manual
+2. **Running Robot Framework tests** → `BaseSalesforceTask` + subprocess Robot
+3. **Calling REST/Connect/Tooling API directly** → `BaseSalesforceTask` with
    `self.org_config.access_token` / `self.org_config.instance_url`
-4. **Calling `sf` CLI against an org** → `SFDXOrgTask`, or `SFDXBaseTask` **plus
-   `salesforce_task = True`** (see the warning below). Only use bare
-   `SFDXBaseTask` when the command genuinely needs no org.
+4. **Calling `sf` CLI against an org** → `(SFDXBaseTask, BaseSalesforceTask)`, passing
+   `org_config.username` as `--target-org` (see the warning below). Not `SFDXOrgTask`.
+   Only use bare `SFDXBaseTask` when the command genuinely needs no org.
 5. **Deploying metadata from a path** → `Deploy` (no class needed)
 6. **Running Apex** → `AnonymousApexTask` (no class needed)
 
@@ -65,25 +69,40 @@ If you subclass anything whose base leaves it `False` — including `SFDXBaseTas
 and your task uses `self.org_config`, declare it explicitly:
 
 ```python
-class MyOrgTask(SFDXBaseTask):
-    salesforce_task = True   # or subclass SFDXOrgTask instead
+class MyOrgTask(SFDXBaseTask, BaseSalesforceTask):   # or: salesforce_task = True
+    ...
 ```
 
-Re-parenting to `SFDXOrgTask` also brings `BaseSalesforceTask._update_credentials`
-(OAuth refresh). Prefer it when your task hits the API directly; setting the flag is
-enough when you shell out to `sf`, which authenticates itself from the username.
+Mixing in `BaseSalesforceTask` also brings `_update_credentials` (OAuth refresh).
+Prefer it when your task hits the API directly; setting the flag is enough when you
+shell out to `sf`, which authenticates itself from the username. `SFDXOrgTask` is
+org-aware too, but for non-scratch orgs its `_get_env` sets `SF_TARGET_ORG` to the
+access token, so this repo's tasks don't use it. When CumulusCI may be absent, give
+the two fallbacks distinct stub classes: `SFDXBaseTask = BaseSalesforceTask = object`
+makes the class statement fail with a duplicate-base `TypeError`.
 
-**Verify it:** `cci task run <task> --help` must list `--org`. This was live in
-`FileBasedAnonymousApexTask` until 2026-07-25; see `tests/test_rlm_apex_file.py`.
+**Verify it:** `cci task run <task> --help` must list `--org`, and
+`tests/test_cci_task_org_option.py` (run under the CumulusCI interpreter) fails for
+any task class under `tasks/` that reads `org_config` without the flag. Twenty-four
+classes shipped without it until todo 244 (issue #320).
+
+Don't declare an `org` entry in `task_options` as well: cci would register `--org`
+twice.
 
 ---
 
 ## Import Pattern
 
 Always guard CCI imports with try/except so the module can be imported for
-linting and testing without CCI installed:
+linting and testing without CCI installed. Import the repo's own `tasks.*` helpers
+(`tasks.soql_utils` and the like) **before** them: CumulusCI's project config registers a
+synthetic `tasks` package and empties its `__path__`, so a `tasks.soql_utils` import placed
+after the CumulusCI imports fails. The tasks that import it carry a one-line comment saying so
+above that import.
 
 ```python
+from tasks.soql_utils import option_flag, option_text, requested_names  # before CumulusCI
+
 try:
     from cumulusci.tasks.sfdx import SFDXBaseTask
     from cumulusci.core.exceptions import TaskOptionsError, CommandException
@@ -119,19 +138,38 @@ class MyTask(BaseTask):
     }
 ```
 
-Access options in `_run_task` via `self.options`:
+Read options through the shared helpers in `tasks/soql_utils.py`, and read every one
+before the first request, so a refused option leaves the org untouched:
 
 ```python
+# Import above the CumulusCI imports (see Import Pattern).
+from tasks.soql_utils import option_flag, option_text, requested_names
+
 def _run_task(self):
-    operation = self.options.get("operation", "list")
-    dev_names = self.options.get("developer_names", [])
-    dry_run = self.options.get("dry_run", False)
+    operation = (option_text(self.options.get("operation"), "operation", TaskOptionsError) or "list").lower()
+    dev_names = requested_names(self.options.get("developer_names"), "developer_names", TaskOptionsError)
+    dry_run = option_flag(self.options.get("dry_run"), "dry_run", TaskOptionsError)
 ```
 
 Option values can be:
-- Strings, booleans, numbers (scalar)
+- Strings, booleans, numbers (scalar). `-o name value` always arrives as a string, so
+  `-o dry_run False` is the truthy string `"False"`: never test a boolean option for truthiness
 - Lists (YAML sequences) — accessed from `self.options` as Python lists
 - YAML anchor references (`*anchor_name`) — resolved by YAML loader
+
+What the helpers do with each shape:
+
+| Helper | None, blank, whitespace | Padded | int `0` | A list | Refused, naming the option |
+|---|---|---|---|---|---|
+| `option_text` | unset (`None`) | stripped | the value `"0"` | refused | a list, tuple, set or dict |
+| `option_flag` | `default` (False unless given) | stripped | False; any int is its truth value (`2` and `-1` True), as in `process_bool_arg` | refused | text outside CumulusCI's `process_bool_arg` words (true/false, yes/no, y/n, on/off, 1/0), e.g. `"maybe"` or `"2"` |
+| `requested_names` | no names (`[]`; so is `[]`) | each name stripped | refused | flattened, split on commas, de-duplicated | an int, an all-blank list, or a list item that is not a string (`- ~`, `- [A, B]`) |
+
+Don't hand-roll a boolean parse (`str(v).lower() == "true"` misreads `" true "` and
+`["true"]`), and don't write an offline `process_bool_arg` fallback: `option_flag`
+needs no CumulusCI and matches its vocabulary (`tests/test_soql_option_hardening.py`
+checks it against the installed CumulusCI). In a Robot task wrapper, changing how an
+option is parsed is a behavioral change and needs a live run (AGENTS.md rule 9).
 
 ---
 
@@ -140,12 +178,12 @@ Option values can be:
 CCI calls `_run_task()` to execute the task. All task logic goes here (or in
 methods called from here).
 
-### Pattern A: BaseTask with REST API
+### Pattern A: BaseSalesforceTask with REST API
 
-Most new tasks in this project use `BaseTask` and access the org directly:
+Most new tasks in this project use `BaseSalesforceTask` and access the org directly:
 
 ```python
-class ManageDecisionTables(BaseTask):
+class ManageExpressionSets(BaseSalesforceTask):
     task_options = { ... }
 
     def _run_task(self):
@@ -160,7 +198,7 @@ class ManageDecisionTables(BaseTask):
 
         # REST API call
         url = f"{instance_url}/services/data/v68.0/query/"
-        params = {"q": "SELECT Id, DeveloperName FROM DecisionTable"}
+        params = {"q": "SELECT Id, DeveloperName FROM ExpressionSetDefinition"}
         response = requests.get(url, headers=headers, params=params)
         response.raise_for_status()
         records = response.json().get("records", [])
@@ -175,6 +213,7 @@ Older tasks in this project use a boilerplate `_prep_runtime()` pattern:
 
 ```python
 class RefreshDecisionTable(SFDXBaseTask):
+    salesforce_task = True   # SFDXBaseTask leaves it False
     keychain_class = BaseProjectKeychain
     task_options = { ... }
 
@@ -207,15 +246,16 @@ class RefreshDecisionTable(SFDXBaseTask):
         # ... use self.access_token, self.instance_url
 ```
 
-**For new tasks, prefer Pattern A** (`BaseTask` + `self.org_config`) — it's
-simpler and doesn't need the keychain boilerplate.
+**For new tasks, prefer Pattern A** (`BaseSalesforceTask` + `self.org_config`) —
+it's simpler and doesn't need the keychain boilerplate. A Pattern B task must still
+make cci offer `--org` (see the warning above).
 
 ### Pattern C: Robot Framework wrapper
 
 Tasks that drive a browser use Robot Framework subprocess:
 
 ```python
-class RunE2ETests(BaseTask):
+class RunE2ETests(BaseSalesforceTask):
     task_options = {
         "suite": {"description": "Robot test suite path", "required": False},
         "outputdir": {"description": "Output directory", "required": False},
@@ -224,7 +264,7 @@ class RunE2ETests(BaseTask):
 
     def _run_task(self):
         cmd = ["python", "-m", "robot"]
-        cmd.extend(["--variable", f"ORG:{self.org_config.username}"])
+        cmd.extend(["--variable", f"ORG_ALIAS:{self.org_config.username}"])
         cmd.extend(["--outputdir", self.options.get("outputdir", "results")])
 
         # Pass feature flags as Robot variables
@@ -232,7 +272,7 @@ class RunE2ETests(BaseTask):
             val = self.project_config.project__custom.get(flag, False)
             cmd.extend(["--variable", f"{flag.upper()}:{val}"])
 
-        cmd.append(self.options.get("suite", "robot/tests"))
+        cmd.append(self.options.get("suite", "robot/rlm-base/tests"))
         result = subprocess.run(cmd, cwd=str(Path.cwd()))
         if result.returncode != 0:
             raise CommandException(f"Robot exited with {result.returncode}")
@@ -267,9 +307,14 @@ tso_mode = self.project_config.project__custom__tso
 # All custom settings as dict
 custom = dict(self.project_config.config.get("project", {}).get("custom", {}))
 
-# API version
-api_version = self.project_config.project__package__api_version  # "68.0" for Release 264
+# API version: "68.0" for Release 264. Strips a leading `v`; raises the given class when unset
+# (or pass default=...). Never org_config.api_version: OrgConfig has no such attribute.
+api_version = project_api_version(self.project_config, TaskOptionsError)
 ```
+
+Import it above the CumulusCI imports (`from tasks.soql_utils import project_api_version`):
+importing CumulusCI empties the repo's `tasks` package path. `tests/test_project_api_version.py`
+fails on any other read of `project__package__api_version` in `tasks/`.
 
 ---
 
@@ -394,6 +439,8 @@ tasks:
 | `UX Personalization` | Flexipage/layout/profile assembly |
 | `E2E Testing` | Robot Framework UI tests |
 | `Partner Relationship Management` | PRM-specific tasks |
+| `Data Management - Currency` | Currency rate updates |
+| `RLM Administration` | Flow group for the `stamp_git_commit` flow |
 
 ---
 
@@ -407,11 +454,13 @@ tasks:
 | `rlm_refresh_decision_table.py` | `RefreshDecisionTable` | Decision table refresh |
 | `rlm_manage_decision_tables.py` | `ManageDecisionTables` | Comprehensive DT management |
 | `rlm_manage_expression_sets.py` | `ManageExpressionSets` | Expression set version management |
-| `rlm_manage_flows.py` | `ManageFlows` | Flow management (activate/deactivate) |
+| `rlm_deploy_expression_sets.py` | `DeployExpressionSets` | `Deploy` subclass behind `activate_and_deploy_expression_sets`: reads back that each deployed version exists under its VersionNumber and is the one that executes (`version_check` fail/warn) |
+| `rlm_manage_flows.py` | `ManageFlows` | Flow management: list/query versions; activate/deactivate by `developer_names` (PATCHes FlowDefinition `activeVersionNumber`) |
 | `rlm_manage_transaction_processing_types.py` | `ManageTransactionProcessingTypes` | TPT management via Tooling API |
 | `rlm_configure_pricing_recipe_table_mappings.py` | `ConfigurePricingRecipeTableMappings` | PricingRecipeTableMapping ensure/list operations via Tooling API |
-| `rlm_ux_assembly.py` | `AssembleAndDeployUX` | Dynamic UX metadata assembly + deploy |
-| `rlm_ux_utils.py` | *(shared utility — no task class)* | `UX_KNOWN_FLAGS`, `_STANDALONE_ORDER`, `get_ux_feature_flags()`, `resolve_flexipage_sources()` — single source of truth for all UX tasks |
+| `rlm_ux_assembly.py` | `AssembleAndDeployUX` | Thin CCI wrapper over `scripts/ux/` (UX assembly + deploy; drift tooling is `scripts/ux/ux_tool.py`, not a task) |
+| `rlm_quote_to_cash.py` | `VerifyQuoteToCash` | Thin wrapper over `cli quote-to-cash` in the Transaction Data Harness (opt-in; writes records) |
+| `rlm_empty_recycle_bin.py` | `EmptyRecycleBin` | Thin wrapper over `scripts/recycle_bin/empty_recycle_bin.py` (Recycle Bin purge; non-fatal by default) |
 | `rlm_stamp_commit.py` | `StampGitCommit` | Git commit stamping into org |
 | `rlm_validate_setup.py` | `ValidateSetup` | Local environment validation |
 | `rlm_robot_e2e.py` | `RunE2ETests` | E2E Robot Framework test runner |
@@ -425,24 +474,36 @@ tasks:
 | `rlm_apex_file.py` | `FileBasedAnonymousApexTask` | Run Apex from file (handles large scripts) |
 | `rlm_docgen.py` | `FixDocumentTemplateBinaries` | Fix DocumentTemplate content binaries |
 | `rlm_create_approval_email_templates.py` | `CreateApprovalEmailTemplates` | Create Lightning Email Templates via REST |
-| `rlm_create_procedure_plan_def.py` | `CreateProcedurePlanDefinition`, `ActivateProcedurePlanVersion` | Procedure Plan via Connect API |
+| `rlm_create_procedure_plan_def.py` | `CreateProcedurePlanDefinition`, `ActivateProcedurePlanVersion`, `DeactivateProcedurePlanVersion` | Procedure Plan via Connect API |
 | `rlm_apply_procedure_plan_overlay.py` | `ApplyProcedurePlanOverlay` | JSON-driven procedure-plan overlays with guarded activation |
 | `rlm_repair_pricing_schedules.py` | `EnsurePricingSchedules` | Ensure pricing schedules exist |
-| `rlm_recalculate_permission_set_groups.py` | `RecalculatePermissionSetGroups` | PSG recalculation + polling |
+| `rlm_recalculate_permission_set_groups.py` | `RecalculatePermissionSetGroups` | PSG recalculation + polling; `force_recalc` recomputes a stale "Updated" group via an empty probe component |
 | `rlm_assign_permission_set_groups.py` | `AssignPermissionSetGroupsTolerant` | PSG assignment with warning tolerance |
 | `rlm_sync_pricing_data.py` | `SyncPricingData` | Sync pricing data |
 | `rlm_reconfigure_expression_set.py` | `ReconfigureExpressionSet` | Reconfigure autoproc expression sets |
-| `rlm_exclude_active_decision_tables.py` | `ExcludeActiveDecisionTables`, `RestoreDecisionTables` | Skip active DTs during deploy |
+| `rlm_deploy_with_fragments.py` | `DeployWithFragments`, `SpliceFragmentsTransform` | Deploy a bundle with text spliced in at markers when a project flag is on (flag-dependent permission set grants and settings) |
+| `rlm_external_credentials.py` | `DeployWithAwsAccountId`, `AwsAccountIdTransform` | `deploy_quantumbit`: sets the committed placeholder AwsAccountId of an AWS external credential from the `aws_account_id` option or `RLM_AWS_ACCOUNT_ID` in the deploy zip, or drops the parameter when neither is set; repo files are never written |
+| `rlm_deactivate_changed_decision_tables.py` | `DeactivateChangedDecisionTables` | Check-only deploy active repo DTs; deactivate and deploy only those a structural change blocks |
 | `rlm_cml.py` | `ExportCML`, `ImportCML`, `ValidateCML` | Constraint Model Language operations |
+| `rlm_clm_clause_sets.py` | `LoadClmClauseSets` | Load the qb-clm DocumentClauseSet rows (`insert_clm_clause_sets`) |
 | `rlm_bre.py` | `ExportBRE` | BRE Rule Library export (SOQL → CSV + metadata retrieve) |
 | `rlm_manage_fulfillment_scope_cnfg.py` | `ManageFulfillmentScopeCnfg` | CustomFulfillmentScopeCnfg CRUD via Tooling API |
 | `rlm_billing.py` | `CreateSequencePolicies` | Create/configure billing sequence policies via Connect API |
-| `rlm_currency.py` | `EnableMultiCurrency`, `SetCorporateCurrency` | Multi-currency enablement and corporate currency setup |
-| `rlm_writeback_ux.py` | `WritebackUXTemplates`, `WritebackFromRetrieve` | Write retrieved UX metadata back to templates |
-| `rlm_retrieve_ux.py` | `RetrieveUXFromOrg` | SOAP-based UX metadata retrieve from org |
-| `rlm_diff_ux.py` | `DiffUXTemplates`, `DiffUXFromRetrieve` | Diff UX templates against org or assembled output |
+| `rlm_currency.py` | `UpdateCurrencyRatesCsv`, `UpdateCurrencyRates` | Fetch live USD rates and update the qb-pricing `CurrencyType.csv`, or patch `CurrencyType.ConversionRate` in a running org |
 | `rlm_enable_timeline.py` | `EnableTimeline` | Enable Timeline for RLM objects |
-| `rlm_modify_context.py` | (legacy) | Context modification helpers |
+| `rlm_enable_clm_context_service.py` | `EnableClmContextService` | Robot wrapper: turn on Context Service for Salesforce Contracts (CLM General Settings) when `clm` is on |
+| `rlm_expression_set_connect.py` | `ExportExpressionSet`, `ApplyExpressionSetOverlay`, `ImportExpressionSet`, `DeleteExpressionSet`, `ValidateExpressionSet` | Expression set export, overlay, import, delete and validation via the BRE Connect API (`expression_set_schema.py` holds the validation types) |
+| `rlm_activate_agents.py`, `rlm_deactivate_agents.py`, `rlm_publish_agents.py`, `rlm_test_agents.py`, `rlm_agents_common.py` | `ActivateAgents`, `DeactivateAgents`, `PublishAgents`, `TestAgents` | Agentforce agent publish, activate, deactivate and CLI Testing Center runs through `sf agent`; `rlm_agents_common.py` holds the shared discovery and JSON-envelope helpers |
+| `rlm_activate_rates.py` | `ActivateRateCardEntries` | Activate rate card entries |
+| `rlm_configure_core_pricing_setup.py`, `rlm_configure_product_discovery_settings.py` | `ConfigureCorePricingSetup`, `ConfigureProductDiscoverySettings` | Robot wrappers for the Pricing Setup default procedure and the Product Discovery default catalog |
+| `rlm_configure_search_index.py`, `rlm_rebuild_search_index.py` | `ConfigureSearchIndex`, `RebuildSearchIndex`, `CheckSearchIndexReadiness` | PCM search index configure, rebuild and readiness check via the Connect API |
+| `rlm_enable_change_data_capture.py` | `EnableChangeDataCapture` | Select Quote and Order for Change Data Capture |
+| `rlm_create_persona_user.py` | `CreatePersonaUser` | Create a persona user |
+| `rlm_fix_scratch_identity.py` | `FixScratchOrgIdentity` | Repair `isScratch` in the local SF CLI auth file for Enterprise-Edition scratch orgs |
+| `rlm_mcp.py` | `ConfigureMcpServers` | Activate hosted MCP servers and build the custom sales-transactions server |
+| `rlm_sharing.py` | `SetOrgWideDefaultsSharingOnly`, `AssertSObjectOWDs` | Set the sharing-only org-wide defaults, and assert sObject OWDs |
+| `rlm_validate_keys.py` | `ValidateSourceDataKeys` | Pre-extraction check of a plan's externalId key fields |
+| `soql_utils.py` | (utilities) | Option readers `option_text`, `option_flag`, `requested_names` (see **Task Options**); `soql_quote`, `soql_like_prefix` (LIKE prefixes), `split_names`, `require_identifier`, `positive_int` for every option that reaches SOQL; `project_api_version` |
 | `robot_utils.py` | (utilities) | Robot Framework utility functions |
 
 ---

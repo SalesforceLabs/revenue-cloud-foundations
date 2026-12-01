@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+"""
+Offline tests for tasks/rlm_mcp.py reconcile and binding-scope logic.
+
+    .venv/bin/python tests/test_rlm_mcp_configure.py
+
+No org needed: the Tooling API is faked by stubbing the task's query/create/update
+methods. Covers (1) an existing-but-inactive McpServerAccess is reactivated, not
+skipped, (2) a binding on another tool with the same (ApiSource, Operation) does
+not make this tool look bound, (3) an access record linked to the wrong server
+fails, (4) a missing invocable fails before any write, and (5) a tool whose
+binding cannot be created is deleted, because one unbound tool makes the gateway
+fail the whole server, (6) an identifier the org does not resolve warns and skips
+the tools that depend on it, (7) a binding to a legacy identifier is rebound,
+(8) a tool the task does not define is removed if unbound and reported if bound,
+(9) the real create/update/delete/report paths, run against a stubbed requests,
+including a hosted server the org refuses on create or on reactivation (NOT
+OFFERED, not FAILED), and (10) `list` wording for a missing hosted server.
+"""
+import logging
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+from tasks import rlm_mcp  # noqa: E402
+from tasks.rlm_mcp import ConfigureMcpServers  # noqa: E402
+
+SERVER_ID = "SRV1"
+
+
+class FakeTask(ConfigureMcpServers):
+    def __init__(self, access=None, tools=None, bindings=None):
+        self.logger = logging.getLogger("fake")
+        self.dry_run = False
+        self.created, self.skipped, self.failed, self.warnings = [], [], [], []
+        self.unavailable = []
+        self.access = access or []
+        self.tools = tools or []
+        self.bindings = bindings or []
+        self.creates = []  # (sobject, body)
+        self.updates = []  # (sobject, id, body)
+        self.deletes = []  # (sobject, id)
+        self.fail_creates = set()  # sobjects whose create fails
+        self.unresolved_creates = False  # binding creates fail as an unknown CONNECT id
+        self._last_soft_error = False
+        self.project_config = None
+
+    def _tooling_query(self, soql):
+        if "FROM McpServerAccess" in soql:
+            return self.access
+        if "FROM McpServerToolDefinition" in soql:
+            return self.tools
+        if "FROM McpServerToolApiDefinition" in soql:
+            # honor the ToolId IN (...) scope like the real API would
+            return [b for b in self.bindings if f"'{b['ToolId']}'" in soql]
+        raise AssertionError(soql)
+
+    def _tooling_create(self, sobject, body, label, soft_error=None):
+        self._last_soft_error = False
+        if self.unresolved_creates and soft_error and sobject == "McpServerToolApiDefinition":
+            self._last_soft_error = True
+            self._warn(label)
+            return None
+        if sobject in self.fail_creates:
+            self.failed.append(label)
+            return None
+        self.creates.append((sobject, body))
+        self.created.append(label)
+        return f"NEW{len(self.creates)}"
+
+    def _tooling_update(self, sobject, record_id, body, label, soft_error=None):
+        self._last_soft_error = False
+        self.updates.append((sobject, record_id, body))
+        self.created.append(label)
+        return True
+
+    fail_deletes = False
+
+    def _tooling_delete(self, sobject, record_id, label, on_failure):
+        if self.fail_deletes:
+            self.failed.append(on_failure)
+            return False
+        self.deletes.append((sobject, record_id))
+        return True
+
+
+def test_inactive_hosted_access_is_reactivated():
+    t = FakeTask(access=[{"Id": "A1", "DeveloperName": "revenue_revenue_cloud", "Active": False}])
+    t._ensure_hosted([("revenue_revenue_cloud", "revenue-cloud")])
+    assert t.updates == [("McpServerAccess", "A1", {"Active": True})], t.updates
+    assert t.creates == []
+
+
+def test_active_hosted_access_is_skipped_and_missing_is_created():
+    t = FakeTask(access=[{"Id": "A1", "DeveloperName": "revenue_revenue_cloud", "Active": True}])
+    t._ensure_hosted(
+        [("revenue_revenue_cloud", "revenue-cloud"), ("industries_revenue_cloud_billing", "rcb")]
+    )
+    assert t.updates == []
+    assert [c[1]["DeveloperName"] for c in t.creates] == ["industries_revenue_cloud_billing"]
+    assert "revenue-cloud" in t.skipped
+
+
+def test_inactive_custom_access_is_reactivated():
+    t = FakeTask(
+        access=[{"Id": "A9", "DeveloperName": rlm_mcp.CUSTOM_SERVER_DEVELOPER_NAME,
+                 "McpServerId": SERVER_ID, "Active": False}]
+    )
+    t._ensure_custom_access(SERVER_ID)
+    assert t.updates == [("McpServerAccess", "A9", {"Active": True})]
+    assert t.creates == []
+
+
+def _tools():
+    return [{"Id": "T1", "ToolName": "placeSalesTransaction"}, {"Id": "T2", "ToolName": "cloneSalesTransaction"}]
+
+
+def test_binding_on_other_tool_does_not_count():
+    # Another server's tool already binds CONNECT/placeSalesTransaction.
+    other = {
+        "Id": "B0", "ToolId": "OTHER", "ApiSource": "CONNECT",
+        "ApiIdentifier": "revenue-transactionmanagement", "Operation": "placeSalesTransaction",
+    }
+    t = FakeTask(tools=_tools(), bindings=[other])
+    t._ensure_tools(SERVER_ID)
+    created = [b for s, b in t.creates if s == "McpServerToolApiDefinition"]
+    assert {b["ToolId"] for b in created} == {"T1", "T2"}, created
+    assert t.failed == []
+
+
+def test_correct_binding_on_this_tool_is_skipped():
+    mine = {
+        "Id": "B1", "ToolId": "T1", "ApiSource": "CONNECT",
+        "ApiIdentifier": "revenue-transactionmanagement", "Operation": "placeSalesTransaction",
+    }
+    t = FakeTask(tools=_tools(), bindings=[mine])
+    t._ensure_tools(SERVER_ID)
+    created = [b for s, b in t.creates if s == "McpServerToolApiDefinition"]
+    assert [b["ToolId"] for b in created] == ["T2"], created
+    assert "binding placeSalesTransaction" in t.skipped
+
+
+def test_wrong_binding_on_this_tool_fails_rather_than_duplicating():
+    wrong = {
+        "Id": "B1", "ToolId": "T1", "ApiSource": "CONNECT",
+        "ApiIdentifier": "something-else", "Operation": "placeSalesTransaction",
+    }
+    t = FakeTask(tools=_tools(), bindings=[wrong])
+    t._ensure_tools(SERVER_ID)
+    assert len(t.failed) == 1 and "placeSalesTransaction" in t.failed[0]
+    created = [b for s, b in t.creates if s == "McpServerToolApiDefinition"]
+    assert [b["ToolId"] for b in created] == ["T2"]
+
+
+def test_failed_binding_removes_the_unbound_tool():
+    # Existing unbound tools (an earlier run) and new ones take the same path.
+    t = FakeTask(tools=_tools())
+    t.fail_creates = {"McpServerToolApiDefinition"}
+    t._ensure_tools(SERVER_ID)
+    assert t.deletes == [("McpServerToolDefinition", "T1"),
+                         ("McpServerToolDefinition", "T2")], t.deletes
+    assert len(t.failed) == 2, t.failed
+
+
+def test_unresolved_connect_identifier_warns_and_skips_the_tool():
+    t = FakeTask(tools=_tools()[1:])  # clone exists; place is new
+    t.warnings = []
+    t.unresolved_creates = True
+    t._ensure_tools(SERVER_ID)
+    assert t.failed == [], t.failed
+    assert any("placeSalesTransaction" in w for w in t.warnings), t.warnings
+    # the place tool was created, its binding was unresolvable, so it was removed
+    assert [d[0] for d in t.deletes] == ["McpServerToolDefinition"], t.deletes
+    clone = [b for s, b in t.creates if s == "McpServerToolApiDefinition"]
+    assert [b["ToolId"] for b in clone] == ["T2"], clone
+
+
+def test_unresolved_mark_matches_only_the_unknown_identifier_error():
+    unknown = 'No \\"industries-revenue\\" identifier found for source \\"CONNECT\\"'
+    bad_op = 'No operation \\"x\\" found for identifier \\"revenue-price\\" from source \\"CONNECT\\"'
+    assert rlm_mcp.UNRESOLVED_IDENTIFIER_MARK in unknown
+    assert rlm_mcp.UNRESOLVED_IDENTIFIER_MARK not in bad_op
+
+
+def test_failed_delete_says_the_server_stays_broken():
+    t = FakeTask(tools=_tools()[:1])
+    t.fail_creates = {"McpServerToolApiDefinition"}
+    t.fail_deletes = True
+    t._ensure_tools(SERVER_ID)
+    assert any("returns 500 for the whole server" in f and "T1" in f for f in t.failed), t.failed
+
+
+def test_unmanaged_unbound_tool_is_removed_and_a_bound_one_kept():
+    stray = [{"Id": "T8", "ToolName": "strayUnbound"}, {"Id": "T9", "ToolName": "strayBound"}]
+    keep = {"Id": "B9", "ToolId": "T9", "ApiSource": "CONNECT",
+            "ApiIdentifier": "x", "Operation": "y"}
+    t = FakeTask(tools=_tools() + stray, bindings=[keep])
+    t._ensure_tools(SERVER_ID)
+    assert t.deletes == [("McpServerToolDefinition", "T8")], t.deletes
+    assert t.failed == [] and any("strayBound" in w for w in t.warnings), (t.failed, t.warnings)
+
+
+def test_unmanaged_unbound_tool_that_cannot_be_deleted_fails():
+    t = FakeTask(tools=_tools() + [{"Id": "T8", "ToolName": "strayUnbound"}])
+    t.fail_deletes = True
+    t._ensure_tools(SERVER_ID)
+    assert any("strayUnbound" in f and "500" in f for f in t.failed), t.failed
+
+
+def test_unmanaged_unbound_tool_dry_run_deletes_nothing():
+    t = FakeTask(tools=_tools() + [{"Id": "T8", "ToolName": "strayUnbound"}])
+    t.dry_run = True
+    t._ensure_tools(SERVER_ID)
+    assert t.deletes == [] and any("would remove" in s for s in t.skipped), t.skipped
+
+
+def test_dry_run_deletes_nothing():
+    t = FakeTask(tools=_tools())
+    t.dry_run = True
+    t.fail_creates = {"McpServerToolApiDefinition"}
+    t._ensure_tools(SERVER_ID)
+    assert t.deletes == []
+
+
+def test_legacy_binding_is_rebound_not_failed():
+    legacy = {
+        "Id": "B1", "ToolId": "T1", "ApiSource": "CONNECT",
+        "ApiIdentifier": "industries-revenue", "Operation": "placeSalesTransaction",
+    }
+    t = FakeTask(tools=_tools(), bindings=[legacy])
+    t._ensure_tools(SERVER_ID)
+    assert t.failed == [], t.failed
+    assert ("McpServerToolApiDefinition", "B1") in t.deletes, t.deletes
+    rebound = [b for s, b in t.creates if s == "McpServerToolApiDefinition" and b["ToolId"] == "T1"]
+    assert [b["ApiIdentifier"] for b in rebound] == ["revenue-transactionmanagement"], rebound
+
+
+def test_legacy_binding_dry_run_changes_nothing():
+    legacy = {
+        "Id": "B1", "ToolId": "T1", "ApiSource": "CONNECT",
+        "ApiIdentifier": "industries-revenue", "Operation": "placeSalesTransaction",
+    }
+    t = FakeTask(tools=_tools(), bindings=[legacy])
+    t.dry_run = True
+    t._ensure_tools(SERVER_ID)
+    assert t.deletes == [] and t.failed == [], (t.deletes, t.failed)
+    assert any("would rebind" in s for s in t.skipped), t.skipped
+
+
+def _legacy():
+    return {"Id": "B1", "ToolId": "T1", "ApiSource": "CONNECT",
+            "ApiIdentifier": "industries-revenue", "Operation": "placeSalesTransaction"}
+
+
+def test_legacy_rebind_whose_create_fails_removes_the_tool():
+    t = FakeTask(tools=_tools(), bindings=[_legacy()])
+    t.fail_creates = {"McpServerToolApiDefinition"}
+    t._ensure_tools(SERVER_ID)
+    assert ("McpServerToolApiDefinition", "B1") in t.deletes
+    assert ("McpServerToolDefinition", "T1") in t.deletes, t.deletes  # not left unbound
+
+
+def test_legacy_delete_failure_fails_and_creates_nothing():
+    t = FakeTask(tools=_tools()[:1], bindings=[_legacy()])
+    t.fail_deletes = True
+    t._ensure_tools(SERVER_ID)
+    assert len(t.failed) == 1 and "legacy binding" in t.failed[0], t.failed
+    assert "unserved" in t.failed[0], t.failed
+    assert not [b for s, b in t.creates if b.get("ToolId") == "T1"], t.creates
+
+
+def test_tools_sharing_an_unresolved_identifier_are_skipped():
+    saved = rlm_mcp.CUSTOM_TOOLS
+    rlm_mcp.CUSTOM_TOOLS = (
+        ("toolA", "CONNECT", "gone-id", "opA"),
+        ("toolB", "CONNECT", "gone-id", "opB"),
+    )
+    try:
+        t = FakeTask()
+        t.unresolved_creates = True
+        t._ensure_tools(SERVER_ID)
+    finally:
+        rlm_mcp.CUSTOM_TOOLS = saved
+    tools_created = [b["ToolName"] for s, b in t.creates if s == "McpServerToolDefinition"]
+    assert tools_created == ["toolA"], tools_created
+    assert any("toolB skipped" in w for w in t.warnings), t.warnings
+    assert t.failed == [], t.failed
+
+
+class _Resp:
+    def __init__(self, status, text):
+        self.status_code, self.text = status, text
+
+    def json(self):
+        import json
+        return json.loads(self.text)
+
+
+class HttpTask(FakeTask):
+    """Runs the REAL _tooling_create/_tooling_delete/_report against a stubbed requests."""
+    _tooling_create = ConfigureMcpServers._tooling_create
+    _tooling_update = ConfigureMcpServers._tooling_update
+    _tooling_delete = ConfigureMcpServers._tooling_delete
+
+    def __init__(self, post_response, **kw):
+        super().__init__(**kw)
+        self.instance_url, self.api_version, self.access_token = "https://x", "68.0", "tok"
+        self.post_response = post_response
+
+
+def _with_requests(task, fn):
+    real_post, real_delete = rlm_mcp.requests.post, rlm_mcp.requests.delete
+    rlm_mcp.requests.post = lambda url, headers=None, json=None: task.post_response
+    rlm_mcp.requests.delete = lambda url, headers=None: _Resp(204, "")
+    try:
+        return fn()
+    finally:
+        rlm_mcp.requests.post, rlm_mcp.requests.delete = real_post, real_delete
+
+
+def test_real_create_unknown_identifier_is_a_warning():
+    t = HttpTask(_Resp(400, '[{"message":"No \\"industries-revenue\\" identifier found for '
+                            'source \\"CONNECT\\"","errorCode":"FIELD_INTEGRITY_EXCEPTION"}]'))
+    out = _with_requests(t, lambda: t._tooling_create(
+        "McpServerToolApiDefinition", {}, "binding x", soft_error=rlm_mcp.UNRESOLVED_IDENTIFIER_MARK))
+    assert out is None and t._last_soft_error and t.failed == [] and len(t.warnings) == 1
+    t._report()  # warnings only: must not raise
+
+
+def test_real_create_other_rejection_is_a_failure():
+    t = HttpTask(_Resp(400, '[{"message":"No operation \\"x\\" found for identifier '
+                            '\\"revenue-price\\" from source \\"CONNECT\\""}]'))
+    out = _with_requests(t, lambda: t._tooling_create(
+        "McpServerToolApiDefinition", {}, "binding x", soft_error=rlm_mcp.UNRESOLVED_IDENTIFIER_MARK))
+    assert out is None and not t._last_soft_error and len(t.failed) == 1 and t.warnings == []
+    try:
+        t._report()
+    except Exception:
+        pass
+    else:
+        raise AssertionError("a failure must make _report raise")
+
+
+def test_real_create_success_resets_the_soft_flag():
+    t = HttpTask(_Resp(201, '{"id": "NEW"}'))
+    t._last_soft_error = True
+    out = _with_requests(t, lambda: t._tooling_create(
+        "McpServerToolApiDefinition", {}, "binding x", soft_error=rlm_mcp.UNRESOLVED_IDENTIFIER_MARK))
+    assert out == "NEW" and not t._last_soft_error
+
+
+def test_hosted_server_the_org_does_not_offer_is_reported_and_the_rest_continue():
+    disabled = '[{"message":"This feature is not enabled","errorCode":"FUNCTIONALITY_NOT_ENABLED"}]'
+    t = HttpTask(None)
+    replies = {"revenue_revenue_cloud": _Resp(400, disabled),
+               "industries_revenue_cloud_billing": _Resp(400, disabled),
+               "industries_revenue_configurator": _Resp(201, '{"id": "NEW"}')}
+    real_post = rlm_mcp.requests.post
+    rlm_mcp.requests.post = lambda url, headers=None, json=None: replies[json["DeveloperName"]]
+    try:
+        t._ensure_hosted(list(rlm_mcp.CORE_HOSTED))
+    finally:
+        rlm_mcp.requests.post = real_post
+    assert t.unavailable == ["revenue-cloud", "revenue-cloud-billing"], t.unavailable
+    assert t.created == ["revenue-configurator"] and t.failed == [], (t.created, t.failed)
+    t._report()  # unavailable servers do not fail the build
+
+
+def _patching(response, fn):
+    real_patch = rlm_mcp.requests.patch
+    rlm_mcp.requests.patch = lambda url, headers=None, json=None: response
+    try:
+        return fn()
+    finally:
+        rlm_mcp.requests.patch = real_patch
+
+
+def test_hosted_server_refused_on_reactivation_is_not_offered():
+    disabled = '[{"message":"This feature is not enabled","errorCode":"FUNCTIONALITY_NOT_ENABLED"}]'
+    t = HttpTask(None, access=[{"Id": "A1", "DeveloperName": "revenue_revenue_cloud", "Active": False}])
+    _patching(_Resp(400, disabled), lambda: t._ensure_hosted([("revenue_revenue_cloud", "revenue-cloud")]))
+    assert t.unavailable == ["revenue-cloud"] and t.failed == [], (t.unavailable, t.failed)
+    assert len(t.warnings) == 1 and "reactivate revenue-cloud" in t.warnings[0], t.warnings
+    t._report()  # NOT OFFERED does not fail the build
+
+
+def test_other_reactivation_rejection_still_fails():
+    t = HttpTask(None, access=[{"Id": "A1", "DeveloperName": "revenue_revenue_cloud", "Active": False}])
+    _patching(_Resp(400, '[{"message":"INVALID_FIELD x","errorCode":"INVALID_FIELD"}]'),
+              lambda: t._ensure_hosted([("revenue_revenue_cloud", "revenue-cloud")]))
+    assert t.unavailable == [] and len(t.failed) == 1, (t.unavailable, t.failed)
+    # A custom server's reactivation passes no soft marks, so the same refusal fails it.
+    t = HttpTask(None, access=[{"Id": "A9", "DeveloperName": rlm_mcp.CUSTOM_SERVER_DEVELOPER_NAME,
+                                "McpServerId": SERVER_ID, "Active": False}])
+    disabled = '[{"message":"This feature is not enabled","errorCode":"FUNCTIONALITY_NOT_ENABLED"}]'
+    _patching(_Resp(400, disabled), lambda: t._ensure_custom_access(SERVER_ID))
+    assert t.unavailable == [] and len(t.failed) == 1, (t.unavailable, t.failed)
+
+
+def test_real_reactivation_success_is_counted():
+    t = HttpTask(None, access=[{"Id": "A1", "DeveloperName": "revenue_revenue_cloud", "Active": False}])
+    t._last_soft_error = True
+    _patching(_Resp(204, ""), lambda: t._ensure_hosted([("revenue_revenue_cloud", "revenue-cloud")]))
+    assert t.created == ["reactivate revenue-cloud"] and t.unavailable == [] and not t._last_soft_error
+
+
+def test_list_says_a_missing_hosted_server_may_not_be_offered():
+    t = FakeTask(access=[])
+    lines = []
+    t.logger = type("L", (), {"info": lambda self, m: lines.append(m),
+                              "warning": lambda self, m: lines.append(m)})()
+    t._custom_server_id = lambda: None
+    t._list_surface([("revenue_revenue_cloud", "revenue-cloud")], want_custom=True)
+    hosted = [m for m in lines if "revenue_revenue_cloud" in m]
+    assert hosted and "may not be offered" in hosted[0] and "NOT OFFERED" in hosted[0], lines
+    custom = [m for m in lines if rlm_mcp.CUSTOM_SERVER_DEVELOPER_NAME in m and "Missing" in m]
+    assert custom and "may not be offered" not in custom[0], lines
+
+
+def test_unregistered_hosted_name_fails_rather_than_reading_as_unavailable():
+    custom = '[{"message":"McpServerId is required for custom server access records"}]'
+    t = HttpTask(_Resp(400, custom))
+    _with_requests(t, lambda: t._ensure_hosted([("revenue_revenue_cloud", "revenue-cloud")]))
+    assert t.unavailable == [] and len(t.failed) == 1
+
+
+def test_other_hosted_rejection_still_fails():
+    t = HttpTask(_Resp(400, '[{"message":"INVALID_FIELD x","errorCode":"INVALID_FIELD"}]'))
+    _with_requests(t, lambda: t._ensure_hosted([("revenue_revenue_cloud", "revenue-cloud")]))
+    assert t.unavailable == [] and len(t.failed) == 1
+
+
+def test_real_delete_success_and_failure():
+    t = HttpTask(None)
+    real_delete = rlm_mcp.requests.delete
+    try:
+        rlm_mcp.requests.delete = lambda url, headers=None: _Resp(204, "")
+        assert t._tooling_delete("X", "1", "x", on_failure="boom") is True and t.failed == []
+        rlm_mcp.requests.delete = lambda url, headers=None: _Resp(400, "[{\"message\":\"no\"}]")
+        assert t._tooling_delete("X", "1", "x", on_failure="boom") is False
+        assert len(t.failed) == 1 and t.failed[0].startswith("boom"), t.failed
+    finally:
+        rlm_mcp.requests.delete = real_delete
+
+
+def test_real_dry_run_create_and_delete_touch_nothing():
+    t = HttpTask(None)
+    t.dry_run = True
+    t._last_soft_error = True
+    assert t._tooling_create("X", {}, "x", soft_error="m") is None and not t._last_soft_error
+    assert t._tooling_delete("X", "1", "x", on_failure="f") is False  # requests not stubbed: would raise
+
+
+def test_hosted_access_linked_to_a_custom_server_fails():
+    t = FakeTask(access=[{"Id": "A1", "DeveloperName": "revenue_revenue_cloud",
+                          "McpServerId": "SRV9", "Active": True}])
+    t._ensure_hosted([("revenue_revenue_cloud", "revenue-cloud")])
+    assert len(t.failed) == 1 and "SRV9" in t.failed[0], t.failed
+    assert t.creates == [] and t.updates == []
+
+
+def test_custom_access_linked_to_another_definition_fails():
+    t = FakeTask(access=[{"Id": "A9", "DeveloperName": rlm_mcp.CUSTOM_SERVER_DEVELOPER_NAME,
+                          "McpServerId": "OLD", "Active": False}])
+    t._ensure_custom_access(SERVER_ID)
+    assert len(t.failed) == 1 and "OLD" in t.failed[0], t.failed
+    assert t.updates == []
+
+
+def test_custom_access_linked_correctly_is_skipped():
+    t = FakeTask(access=[{"Id": "A9", "DeveloperName": rlm_mcp.CUSTOM_SERVER_DEVELOPER_NAME,
+                          "MasterLabel": rlm_mcp.CUSTOM_SERVER_LABEL,
+                          "McpServerId": SERVER_ID, "Active": True}])
+    t._ensure_custom_access(SERVER_ID)
+    assert t.failed == [] and t.updates == [] and t.creates == []
+
+
+def test_missing_invocable_fails_before_any_write():
+    class NoApex(FakeTask):
+        def _tooling_query(self, soql):
+            if "FROM ApexClass" in soql:
+                return []
+            return super()._tooling_query(soql)
+
+    t = NoApex()
+    try:
+        t._preflight_custom()
+    except Exception as exc:  # CommandException, or Exception offline
+        assert "No records were modified" in str(exc)
+    else:
+        raise AssertionError("expected the preflight to fail")
+    assert t.creates == [] and t.updates == []
+
+
+def test_run_task_preflights_before_any_hosted_write():
+    class Org:
+        access_token, instance_url, api_version = "tok", "https://x", "68.0"
+
+    class NoApex(FakeTask):
+        def _tooling_query(self, soql):
+            if "FROM ApexClass" in soql:
+                return []
+            return super()._tooling_query(soql)
+
+        def _preflight(self):
+            pass
+
+    t = NoApex()  # no access rows, so a hosted write would happen if it ran first
+    t.options, t.org_config = {}, Org()
+    try:
+        t._run_task()
+    except Exception as exc:
+        assert "No records were modified" in str(exc), exc
+    else:
+        raise AssertionError("expected the preflight to fail")
+    assert t.creates == [] and t.updates == [], (t.creates, t.updates)
+
+
+def _run_ensure(options, flag):
+    """Run _run_task with every phase stubbed, and report whether the custom server ran."""
+    class Org:
+        access_token, instance_url, api_version = "tok", "https://x", "68.0"
+
+    class Project:
+        project__custom__mcp_custom_server = flag
+
+    calls = []
+
+    class T(FakeTask):
+        def _preflight(self):
+            pass
+
+        def _preflight_custom(self):
+            calls.append("preflight_custom")
+
+        def _ensure_hosted(self, wanted):
+            calls.append("hosted")
+
+        def _ensure_custom_server(self):
+            calls.append("custom")
+
+    t = T()
+    t.options, t.org_config, t.project_config = options, Org(), Project()
+    t._run_task()
+    return calls
+
+
+def test_custom_server_follows_the_flag_and_the_option_overrides_it():
+    assert _run_ensure({}, None) == ["preflight_custom", "hosted", "custom"]  # flag absent: on
+    assert _run_ensure({}, True) == ["preflight_custom", "hosted", "custom"]
+    assert _run_ensure({}, False) == ["hosted"]
+    assert _run_ensure({}, "False") == ["hosted"]  # a -o flag override arrives as a string
+    assert _run_ensure({"custom_server": "True"}, False) == ["preflight_custom", "hosted", "custom"]
+    assert _run_ensure({"custom_server": "False"}, True) == ["hosted"]
+
+
+def _run_options(options, flag=None):
+    """Run _run_task with every request stubbed to record; return (error text or None, calls, task)."""
+    class Org:
+        access_token, instance_url = "tok", "https://x"
+
+    class Project:
+        project__custom__mcp_custom_server = flag
+        project__package__api_version = "68.0"
+
+    calls = []
+
+    class T(FakeTask):
+        def _preflight(self):
+            calls.append("preflight")
+
+        def _preflight_custom(self):
+            calls.append("preflight_custom")
+
+        def _ensure_hosted(self, wanted):
+            calls.append(("hosted", len(wanted)))
+
+        def _ensure_custom_server(self):
+            calls.append("custom")
+
+        def _list_surface(self, wanted, want_custom):
+            calls.append(("list", len(wanted), want_custom))
+
+        def _report(self):
+            pass
+
+    t = T()
+    t.options, t.org_config, t.project_config = options, Org(), Project()
+    try:
+        t._run_task()
+        return None, calls, t
+    except Exception as exc:  # TaskOptionsError, or Exception offline
+        return str(exc), calls, t
+
+
+CORE = len(rlm_mcp.CORE_HOSTED)
+ALL = CORE + len(rlm_mcp.PLATFORM_HOSTED)
+
+
+def test_options_blank_whitespace_and_padded_values():
+    # Each case expects the hosted request to be made: an empty `calls` fails it.
+    cases = [
+        ({}, False, CORE),
+        ({"dry_run": None, "platform_servers": None}, False, CORE),
+        ({"dry_run": "", "platform_servers": ""}, False, CORE),
+        ({"dry_run": "  ", "platform_servers": "  "}, False, CORE),  # whitespace was a raw TypeError
+        ({"dry_run": " true ", "platform_servers": " TRUE "}, True, ALL),
+        ({"dry_run": "on", "platform_servers": "y"}, True, ALL),  # CumulusCI's vocabulary
+        ({"dry_run": 0, "platform_servers": 0}, False, CORE),  # int 0 is a value: False
+        ({"dry_run": True, "platform_servers": True}, True, ALL),
+    ]
+    for options, dry_run, hosted in cases:
+        err, calls, t = _run_options(dict(options, custom_server="false"))
+        assert err is None, (options, err)
+        assert calls == ["preflight", ("hosted", hosted)], (options, calls)
+        assert t.dry_run is dry_run, (options, t.dry_run)
+
+
+def test_options_refused_by_name_before_any_request():
+    cases = [
+        ({"dry_run": ["true"]}, "dry_run must be a single value"),
+        ({"dry_run": "maybe"}, "dry_run must be true or false"),
+        ({"platform_servers": ["true"]}, "platform_servers must be a single value"),
+        ({"platform_servers": "maybe"}, "platform_servers must be true or false"),
+        ({"custom_server": ["false"]}, "custom_server must be a single value"),
+        ({"custom_server": "maybe"}, "custom_server must be true or false"),
+        ({"operation": ["list"]}, "operation must be a single value"),
+        ({"operation": 0}, "operation must be 'ensure' or 'list'"),
+        ({"api_version": ["68.0"]}, "api_version must be a single value"),
+    ]
+    for options, needle in cases:
+        err, calls, _ = _run_options(options)
+        assert err is not None and needle in err, (options, err)
+        assert calls == [], (options, calls)
+
+
+def test_options_operation_and_custom_server_blank_fall_back():
+    err, calls, _ = _run_options({"operation": "  LIST  "})
+    assert err is None and calls == ["preflight", ("list", CORE, True)], (err, calls)
+    err, calls, _ = _run_options({"operation": "   "})  # blank is the default, ensure
+    assert err is None and calls == ["preflight", "preflight_custom", ("hosted", CORE), "custom"], (err, calls)
+    # A blank custom_server is unset, so the flag decides; it was a raw TypeError.
+    for blank in ("", "  ", None):
+        err, calls, _ = _run_options({"custom_server": blank}, flag=False)
+        assert err is None and calls == ["preflight", ("hosted", CORE)], (blank, err, calls)
+        err, calls, _ = _run_options({"custom_server": blank}, flag=None)
+        assert err is None and "custom" in calls, (blank, err, calls)
+    err, calls, _ = _run_options({}, flag="maybe")
+    assert err is not None and "mcp_custom_server must be true or false" in err and calls == [], (err, calls)
+
+
+def test_list_labels_a_leftover_custom_server_when_custom_is_off():
+    class T(FakeTask):
+        def _tooling_query(self, soql):
+            if "FROM McpServerAccess" in soql:
+                return [{"DeveloperName": rlm_mcp.CUSTOM_SERVER_DEVELOPER_NAME,
+                         "MasterLabel": rlm_mcp.CUSTOM_SERVER_LABEL, "Active": True}]
+            return []
+
+    t = T()
+    lines = []
+    t.logger = type("L", (), {"info": lambda self, m: lines.append(m),
+                              "warning": lambda self, m: lines.append(m)})()
+    t._list_surface([], want_custom=False)
+    row = [m for m in lines if rlm_mcp.CUSTOM_SERVER_LABEL in m]
+    assert row and "not removed" in row[0] and "UNMANAGED" not in row[0], lines
+
+
+def test_list_labels_the_pre_264_record_on_a_264_org():
+    class T(FakeTask):
+        api_version = "68.0"
+
+        def _tooling_query(self, soql):
+            if "FROM McpServerAccess" in soql:
+                return [{"DeveloperName": "industries_revenue_cloud",
+                         "MasterLabel": "Old RC", "Active": True}]
+            return []
+
+    for version, want in (("68.0", True), ("67.0", False)):
+        t = T()
+        t.api_version = version
+        lines = []
+        t.logger = type("L", (), {"info": lambda self, m: lines.append(m),
+                                  "warning": lambda self, m: lines.append(m)})()
+        t._list_surface(list(rlm_mcp.core_hosted(version)), want_custom=False)
+        row = [m for m in lines if "Old RC" in m]
+        assert row, lines
+        if want:
+            assert "superseded by revenue_revenue_cloud" in row[0] and "UNMANAGED" not in row[0], row
+        else:
+            assert "managed" in row[0] and "UNMANAGED" not in row[0] and "superseded" not in row[0], row
+
+
+def test_core_hosted_domain_follows_the_api_version():
+    names = lambda v: [n for n, _ in rlm_mcp.core_hosted(v)]
+    for v in ("68.0", "68", "69.0", " 68.0 "):
+        assert names(v)[0] == "revenue_revenue_cloud", v
+    for v in ("66.0", "67.0", "67.9"):
+        assert names(v)[0] == "industries_revenue_cloud", v
+    assert names("66.0")[1:] == names("68.0")[1:]
+    try:
+        rlm_mcp.core_hosted("sixty-eight")
+    except Exception as exc:
+        assert "api_version" in str(exc)
+    else:
+        raise AssertionError("a non-numeric api_version was accepted")
+
+
+def test_run_task_wants_the_server_name_of_its_api_version():
+    for version, first in (("68.0", "revenue_revenue_cloud"), ("66.0", "industries_revenue_cloud")):
+        seen = []
+
+        class T(FakeTask):
+            def _preflight(self):
+                pass
+
+            def _ensure_hosted(self, wanted):
+                seen.append(wanted[0][0])
+
+        t = T()
+        t.options = {"api_version": version, "custom_server": "False"}
+        t.org_config = type("O", (), {"access_token": "x", "instance_url": "https://i"})()
+        t._report = lambda: None
+        t._run_task()
+        assert seen == [first], (version, seen)
+
+
+def test_no_overlay_class_remains():
+    assert not hasattr(rlm_mcp, "DeployMcpOverlay")
+
+
+from _harness import Harness  # noqa: E402  (tests/ is on sys.path when run directly)
+
+if __name__ == "__main__":
+    sys.exit(Harness("rlm mcp configure").run_tests(globals()))

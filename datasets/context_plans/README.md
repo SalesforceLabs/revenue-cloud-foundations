@@ -4,8 +4,8 @@ Additive **context-plan JSON** consumed by the `manage_context_definition` /
 `apply_context_*` CumulusCI tasks (class `rlm_context_service.ManageContextDefinition`)
 and by `ExtendStandardContext`. Each plan declares the attributes, mappings, and
 tags this repo layers onto a Revenue Cloud **Context Definition** — e.g. adding
-`RampMode__c` to the Sales Transaction context and mapping it to
-`QuoteLineItem.RLM_RampMode__c`.
+`RLM_Approval__c` to the Sales Transaction context and mapping it to
+`QuoteLineItem.RLM_Approval__c`.
 
 ## What this format is (and is not)
 
@@ -14,9 +14,9 @@ artifact. The platform has no context *import* format; our CCI task reads a plan
 and drives the standard Connect / SObject-REST APIs to apply it. Two other
 formats exist and are distinct:
 
-- **MDAPI `.contextDefinition`** (`force-app/main/default/contextDefinitions/`,
-  deployed by `deploy_context_definitions`) — the platform's *tracked-metadata*
-  format. Deploys a definition as one atomic unit; can't express "add just these
+- **MDAPI `.contextDefinition`** — the platform's *tracked-metadata* format. The repo
+  keeps only reference-only, pre-264 snapshots of it, in
+  `docs/references/context-definitions/`; nothing deploys them. Deploys a definition as one atomic unit; can't express "add just these
   N artifacts" and can't set activation/default-mapping. Different layer.
 - **Connect / SObject-REST payloads** — the platform *runtime* wire format. The
   CCI task builds these from a plan; you do not hand-author them.
@@ -40,14 +40,18 @@ A `manifest.json` points at each plan file:
 ```json
 { "contexts": [
   { "developerName": "RLM_SalesTransactionContext",
-    "planFile": "contexts/ramp_mode.json" } ] }
+    "planFile": "contexts/approvals.json" } ] }
 ```
 
-Current plans: **Billing**, **ConstraintEngineNodeStatus**, **DocGen**
-(`create: true` — a net-new custom definition), **PartnerAccount**,
-**PrmPricing**, **RampMode**. Four extend `RLM_SalesTransactionContext`
-(`ConstraintEngineNodeStatus`, `PartnerAccount`, `PrmPricing`, `RampMode`);
-`Billing` and `DocGen` target their own definitions.
+Current plans: **Approvals**, **Billing**, **ConstraintEngineNodeStatus**,
+**ContractPricing**, **DocGen** (`create: true` — a net-new custom definition),
+**mfg**, **PartnerAccount**, **PrmPricing**, **Promotions**. Six extend
+`RLM_SalesTransactionContext` (`Approvals`, `ConstraintEngineNodeStatus`,
+`ContractPricing`, `mfg`, `PartnerAccount`, `PrmPricing`); `Billing`, `DocGen`
+and `Promotions` target their own definitions (`Promotions` extends
+`ExtendedCartEligiblePromotion`, applied only by the on-demand `prepare_promotions` flow). `ContractPricing` is the only one applied in `prepare_core`
+(`extend_context_definitions` step 3), because the base pricing procedure
+references its tag and is first deployed right after.
 
 ## Schema, enums, limits, `__c` rule — see the skill
 
@@ -68,15 +72,15 @@ of truth:
 ```bash
 # Lint (offline — no org). Must be 0 errors before applying.
 python scripts/context_service/definition/validate_context_plan.py \
-  datasets/context_plans/RampMode/manifest.json
+  datasets/context_plans/Approvals/manifest.json
 
 # Inspect / compare a live definition (read-only)
 python scripts/context_service/definition/describe_context.py --target-org <sf_alias> --developer-name <name>
 python scripts/context_service/definition/diff_context.py --target-org <sf_alias> \
-  --plan-file datasets/context_plans/RampMode/manifest.json
+  --plan-file datasets/context_plans/Approvals/manifest.json
 
 # Apply (mutates the org) — via the CCI task, not a script
-cci task run manage_context_definition -o plan_file datasets/context_plans/RampMode/manifest.json --org <cci_alias>
+cci task run manage_context_definition -o plan_file datasets/context_plans/Approvals/manifest.json --org <cci_alias>
 ```
 
 `diff_context.py` and `patch_context.py` (both read-only) can compare a plan

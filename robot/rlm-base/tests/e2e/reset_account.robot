@@ -4,9 +4,8 @@ Documentation     Resets the test Account by running the RLM_Reset_Account Quick
 ...               Clears transactional data (Opportunities, Quotes, Orders, Assets)
 ...               before re-running E2E tests.
 ...
-...               Run via CCI (the robot_* tasks reject --org, issue #320 — select the org first):
-...                 cci org default beta
-...                 cci task run robot_reset_account
+...               Run via CCI:
+...                 cci task run robot_reset_account --org beta
 Resource          ../../resources/E2ECommon.robot
 Resource          ../../variables/E2EVariables.robot
 Suite Setup       Setup Reset Account
@@ -21,7 +20,10 @@ ${ACCOUNT_ID}           ${EMPTY}
 Reset Account
     [Documentation]    Runs the Reset Account QuickAction on the test Account.
     [Tags]    e2e    maintenance
-    Pause For Recording If Enabled    Paused on Account page before Reset.
+    # The Reset Account action is on the Revenue Cloud app's Account page only; a record URL
+    # opened without it uses another app's page, which has no such action (pack 431).
+    Navigate To App    Revenue Cloud
+    Pause For Recording If Enabled    Paused before opening the Account to reset it.
     Reset Test Account    ${ACCOUNT_ID}
     # Verify account page reloaded
     Navigate To Account    ${ACCOUNT_ID}

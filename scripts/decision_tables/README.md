@@ -34,7 +34,7 @@ A Decision Table has two independently managed layers:
 | `describe_decision_table.py` | Show one complete Tooling definition. |
 | `diff_decision_tables.py` | Compare two definitions in one org or across two orgs. |
 | `trace_decision_table.py` | Find pricing recipe mappings that reference a table. |
-| `dump_decision_table_data.py` | Sample the materialized data layer. `--filter FIELD:VALUE` is available for CSV tables. |
+| `dump_decision_table_data.py` | Sample the materialized data layer. `--filter FIELD:VALUE` and `--version-number N` are available for CSV tables; without `--version-number` the read also lists rows that belong to no version. |
 
 ### Mutating, preview by default
 
@@ -44,8 +44,8 @@ A Decision Table has two independently managed layers:
 | `update_decision_table.py` | Replace an existing Tooling definition with one PATCH. Active tables are rejected by Salesforce. |
 | `activate_decision_table.py` | Activate a table and wait for the terminal status. CSV tables activate their unambiguous file-import version. |
 | `deactivate_decision_table.py` | Deactivate a table and confirm the terminal status. |
-| `refresh_decision_table.py` | Queue a full or incremental refresh. Versioned CSV tables require `--version-number`. `--incremental` is refused unless the table has `isIncrementalSyncEnabled = true`. |
-| `upload_decision_table_data.py` | Append CSV rows and wait for `Completed`, `CompletedWithErrors`, or `Failed`. |
+| `refresh_decision_table.py` | Queue a full or incremental refresh. Versioned CSV tables require `--version-number`. `--incremental` requests an incremental; without it Release 264 picks full or incremental itself. |
+| `upload_decision_table_data.py` | Append CSV rows to a file-import version and wait for `Completed`, `CompletedWithErrors`, or `Failed`. Uses the table's only version; pass `--version-number` when there are several. Afterward, refresh an Active version (`refresh_decision_table.py --version-number N`); activate a Draft version with `activate_decision_table.py` when it is the table's only version, otherwise in Setup on the version page. Rows must go into a version: rows posted without one are listed by the data endpoint but the lookup answers No Match (see `.cursor/skills/decision-tables/authoring-and-data-model.md` → *CSV Based tables*). |
 | `delete_decision_table.py` | Delete with one Tooling request. Active or referenced tables are rejected by Salesforce. |
 
 Every command supports `--help` and `--json` for successful structured output.
@@ -76,7 +76,9 @@ python scripts/decision_tables/dump_decision_table_data.py \
 ```
 
 For a cross-org diff, add `--other-org "other-sf-alias"`. For a CSV data sample,
-`--filter Region:North` performs exact, case-sensitive matching. The command
+`--filter Region:North` performs exact, case-sensitive matching, and
+`--version-number N` reads one version (to check a load: the unscoped read also
+lists rows that belong to no version). The command
 omits `--limit` when a filter is present because the platform rejects some
 filter/limit combinations.
 
@@ -103,11 +105,14 @@ python scripts/decision_tables/update_decision_table.py \
 python scripts/decision_tables/activate_decision_table.py \
   --target-org "$SF_ORG" --developer-name "$TABLE" --confirm
 
-# Append CSV data, then activate.
+# Append CSV data to the Draft version, then activate (activation starts the refresh).
 python scripts/decision_tables/upload_decision_table_data.py \
   --target-org "$SF_ORG" --developer-name "$CSV_TABLE" --csv rows.csv --confirm
 python scripts/decision_tables/activate_decision_table.py \
   --target-org "$SF_ORG" --developer-name "$CSV_TABLE" --confirm
+# Rows appended to an already Active version reach the lookup after a version refresh.
+python scripts/decision_tables/refresh_decision_table.py \
+  --target-org "$SF_ORG" --developer-name "$CSV_TABLE" --version-number 1 --confirm
 
 # Queue a refresh.
 python scripts/decision_tables/refresh_decision_table.py \
@@ -130,14 +135,13 @@ lifecycle and dependency errors.
 - Deactivate before updating or deleting an Active table.
 - CSV upload is append-only. Replace data with a fresh table rather than relying
   on overwrite behavior.
-- Refresh is asynchronous. Confirm completion from `LastSyncDate` or
-  `LastIncrementalSyncDate`, not from the queued response alone.
-- `--incremental` requires `isIncrementalSyncEnabled = true` on the table.
-  Salesforce accepts the request when it is false and then syncs nothing, so
-  there is no platform error to return — the one place this toolkit pre-checks
-  instead of deferring. `refresh_decision_table.py` refuses; pass
-  `--allow-disabled-incremental` to queue the no-op deliberately. Read the flag
-  with `describe_decision_table.py` (`incrSync`).
+- Refresh is asynchronous. Confirm completion from the later of `LastSyncDate`
+  and `LastIncrementalSyncDate`, not from the queued response alone. In Release
+  264 a full request can run as incremental, so which stamp moves is the
+  platform's choice.
+- Release 264 does not consult `isIncrementalSyncEnabled`, so
+  `refresh_decision_table.py` no longer refuses `--incremental` when it is false
+  (issue #587). `--allow-disabled-incremental` is accepted and has no effect.
 
 ## Verification
 

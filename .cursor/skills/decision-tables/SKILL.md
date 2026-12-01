@@ -30,8 +30,26 @@ lifecycle work through the standalone `scripts/decision_tables/` toolkit. Read
 1. **Refresh after any catalog, pricing, rate or contract change.** `prepare_rlm_org`
    ends with `refresh_all_decision_tables` then `rebuild_search_index` for this reason.
    A build that loads data after those steps leaves stale tables behind.
+   **The refresh flow returns before the tables are fresh, so wait before pricing**: rerun
+   `check_decision_table_freshness` until the tables your pricing reads are no longer Stale
+   (see *Refreshing*).
+   Rating setup, qualification and tax tables have no runtime refresh: after editing that
+   setup data, use the Manager's **Refresh stale only**, or its **Reads object** filter.
+   The exception is the tables the order-activation flow queues itself, and Asset Action Source
+   Entries V2 can still read Stale minutes after an activation (`refresh-permissions.md` →
+   *The order-activation flow*; wait, then poll before pricing an amendment).
+   **The Refresh Decision Table action is admin-only, with measured exceptions**: it queues
+   only for a user with Modify All Data *and* Customize Application, unless the flow runs in
+   system context without sharing (the contract- and order-activation flows do). The refusal
+   is a generic fault that names no permission. Setup's Refresh button, the Connect route,
+   Sync Pricing Data and the Manager each have their own gate; the measured matrix is in
+   `refresh-permissions.md`.
 2. **Check freshness headlessly** — `cci task run check_decision_table_freshness --org "your-cci-alias"`.
-   Add `-o param1 strict` to fail a build on any stale table.
+   Add `-o param1 strict` to fail a build on any stale table, or `-o param1 json` for the
+   dependency map as JSON (`examples-and-platform-facts.md`). Without `strict` the task exits 0 even when tables
+   are Stale, so read the counts it prints [Repo: scripts/apex/checkDecisionTableFreshness.apex]. On a Trialforce-spun org,
+   `cci flow run check_org_readiness --org "your-cci-alias"` also checks that the search
+   index was built in this org (`check_search_index_readiness`).
 3. **Freshness is measured against EVERY object a table reads**, not just its source
    object. A table that pulls a column across a lookup goes stale when that lookup's
    record changes, with no row of its own touched.
@@ -39,12 +57,16 @@ lifecycle work through the standalone `scripts/decision_tables/` toolkit. Read
    triggering row is written. See *The timing rule*.
 5. **Discover tables from the org; do not trust a hardcoded list** as an inventory.
    `cumulusci.yml`'s `dt_*_decision_tables` lists are refresh *instructions* scoped by
-   feature flag, not a census of what exists.
+   feature flag, not a census of what exists. `manage_decision_tables -o operation validate_lists`
+   compares them to the org and attributes each missing name to the `when:` of the flow
+   step that uses its list: a flag-off absence reads as expected, a flag-on one as
+   unexpected (`-o strict true` fails on those).
 6. **"Not comparable" is a refusal, not a failure.** It means the freshness check
    declined to guess. Only **Stale** is a positive finding.
 7. **Definition and data are separate layers.** Editing columns or source bindings does
-   not synchronize source rows; refresh (or CSV upload, where applicable) updates the
-   materialized data layer.
+   not synchronize source rows; refresh updates the materialized data layer. A CSV
+   upload loads rows into a file-import version, which reach the lookup when a Draft
+   version is activated or after an Active version is refreshed.
 8. **Deactivate before modifying an Active definition.** Run deactivate, update, and
    activate as separate commands so each platform failure returns independently. All
    mutators preview by default and require `--confirm` to write.
@@ -88,6 +110,8 @@ Use this skill when you are:
 - maintaining an org headlessly and needing its readiness state
 - inspecting, diffing, tracing, creating, updating, activating, or deleting a definition
 - sampling source-backed rows or uploading data to a `CsvUpload` table
+- changing `manage_decision_tables` or the `refresh_dt_*` task code (read
+  `lifecycle-and-refresh.md` → *The CCI refresh tasks* first)
 
 Not this skill: authoring the pricing procedures that *consume* a lookup
 (`.cursor/skills/pricing-wiring/SKILL.md`), or expression-set overlays
@@ -104,7 +128,7 @@ All mutators preview by default and write only with `--confirm`.
 | Compare orgs/specs | `diff_decision_tables.py` |
 | Trace recipe-table mappings | `trace_decision_table.py` |
 | Sample the materialized data layer | `dump_decision_table_data.py` |
-| Upload `CsvUpload` rows | `upload_decision_table_data.py` |
+| Upload `CsvUpload` rows | `upload_decision_table_data.py` (loads into a file-import version, `--version-number` when there are several. Then refresh an Active version with `refresh_decision_table.py --version-number N`; activate a Draft version with `activate_decision_table.py` when it is the table's only version, otherwise in Setup on the version page. Rows loaded without a version answer No Match; see `authoring-and-data-model.md` → *CSV Based tables*) |
 | Create/update/activate/deactivate/delete | Preview-by-default Tooling commands under `scripts/decision_tables/` |
 | Build-critical deploy and refresh | CCI tasks and flows in `cumulusci.yml` |
 
@@ -137,50 +161,10 @@ restrictions, CSV upload, async refresh, and recipe mapping validation are in
 
 ## Discovery — what this org actually has
 
-Always start here. Counts and names differ per release and per feature flag.
-
-> ⚠ **The 5 Decision Table setup objects are Tooling-only.** `DecisionTable`,
-> `DecisionTableParameter`, `DecisionTableSourceCriteria` (and the two dataset
-> objects) are not on the standard data API, so every `sf data query` below passes
-> `--use-tooling-api` (`-t`). Without it the query fails
-> (`sObject type 'DecisionTable' is not supported`). The toolkit inspectors
-> (`list_decision_tables.py`, `describe_decision_table.py`) already route through the
-> Tooling surface, so prefer them when you have the toolkit on PATH.
-
-```bash
-sf data query -t -q "SELECT DeveloperName, SetupName, DataSourceType, SourceObject, UsageType, Status, LastSyncDate FROM DecisionTable ORDER BY UsageType, SetupName" --target-org "your-sf-alias"
-```
-
-> `SetupName` (the human label) and `DataSourceType` (`SingleSobject` /
-> `MultipleSobjects` / `CsvUpload`) are top-level Tooling-queryable columns. Don't confuse
-> them with `MasterLabel`, which on `DecisionTable` is the constant object label
-> `"Decision Tables"` on every row (useless for sorting/identifying a specific
-> table) — use `SetupName` to label and order.
-
-What a table reads **besides** its source object — the columns it materialises across
-lookups, which is where most surprise staleness comes from:
-
-```bash
-sf data query -t -q "SELECT DecisionTableId, FieldPath, DomainObject FROM DecisionTableParameter" --target-org "your-sf-alias"
-```
-
-The filter a table applies to its source, if any:
-
-```bash
-sf data query -t -q "SELECT DecisionTableId, SourceFieldName, Operator, Value, ValueType FROM DecisionTableSourceCriteria" --target-org "your-sf-alias"
-```
-
-### Reading `DecisionTableParameter` correctly
-
-Two important edge cases:
-
-- ⚠ **`DomainObject` can hold the literal string `'null'`** for a column that
-  comes from the table's own object. `String.isBlank` does **not** catch it.
-- ⚠ **`DomainObject` names only the object that owns the FINAL field of a path.** For
-  `AssetRateCardEntryId.RateCardEntryId.RateUnitOfMeasureName` it says `RateCardEntry`
-  and never mentions `AssetRateCardEntry` — yet re-pointing that intermediate's lookup
-  changes what a refresh materialises. Resolve **every hop of `FieldPath`**, not just
-  `DomainObject`.
+Never trust a hardcoded table list as an inventory. `discovery.md` has the queries that list
+the org's tables, their source objects, criteria and columns, and the `DecisionTableParameter`
+edge cases (`DomainObject` holding the literal string `'null'`, and naming only the final
+field of a path).
 
 ## Freshness — what the verdicts mean
 
@@ -190,9 +174,9 @@ component does, so they cannot disagree.
 
 | Verdict | Means |
 |---|---|
-| **Fresh** | The last full sync is later than the newest change **visible to the running user** in *every* object the table reads. Scoped on purpose — see limit 3 below. |
+| **Fresh** | The last sync — full or incremental, whichever is later — is later than the newest change **visible to the running user** in *every* object the table reads. Scoped on purpose — see limit 3 below. The reason says which sync it rests on. |
 | **Stale** | Something the table reads changed **at or after** the sync. The reason names the object that drove it, and says so explicitly when the two timestamps tie. |
-| **Not comparable** | The check refused to guess — a source criterion it could not faithfully reproduce, a dependency it could not check, or no sObject behind the table at all (`CsvUpload`, `ContextDefinition`, whose freshness is the upload or the Context Definition, not a record timestamp). Compare by hand. |
+| **Not comparable** | The check refused to guess — a source criterion it could not faithfully reproduce, a dependency it could not check, sharing that can hide rows of an object it reads from the running user (limit 3), or no sObject behind the table at all (`CsvUpload`, `ContextDefinition`, whose freshness is the upload or the Context Definition, not a record timestamp). Compare by hand. |
 | **Unknown** | The source could not be read: no source object recorded, the object missing from this org, no permission on it, or its probe failed. |
 
 Two limits apply to **every** verdict, by construction. A third is listed and **closed**,
@@ -208,9 +192,14 @@ so it is not reintroduced:
 3. Probes run in `USER_MODE`, so they see only rows the running user can see. ⚠ **Run the
    check as an operator with org-wide read.** A row hidden from the caller by sharing and
    modified after the sync is invisible to the probe, and the failure direction is the bad
-   one — Fresh while stale. Every verdict says "visible" for this reason; nothing here
-   proves the caller sees every row. The Manager is on the shared Home page, so a
-   restricted persona can run it and get a verdict scoped to their own view.
+   one — Fresh while stale. Every verdict says "visible" for this reason. The Manager is on
+   the shared Home page, so a restricted persona can run it and get a verdict scoped to
+   their own view. **Narrowed:** Fresh is withdrawn to Not comparable, naming the object,
+   when a table reads an object whose sharing can hide rows from the caller (Private, or
+   controlled by a Private master) and the caller lacks View All. On 264 that is IndexRate
+   and BindingObjectRateCardEntry for the salesrep persona (7 tables). Every probed object
+   counts, including those a source criterion traverses. Still unchecked: restriction rules
+   and external users' sharing.
 
 Within what its probes can observe, the design deliberately trades coverage for not
 guessing: an unnecessary refresh is cheap, a false all-clear is not. Over-refusing into
@@ -233,16 +222,38 @@ header — read it there rather than re-deriving it.
 | Path | Use when |
 |---|---|
 | `cci flow run refresh_all_decision_tables --org "your-cci-alias"` | After a build, a data load, or any catalog/pricing change. Flag-scoped. |
-| The **Decision Table Manager** component (Home page, utilities accordion) | Interactive: per-table refresh, status polling, why a table is stale. |
-| Setup → Decision Tables | One table, manually. |
-| `RLM_Refresh_Decision_Tables_Bulk` flow | From Apex or another flow — the only way Apex can reach the refresh action. |
+| The **Decision Table Manager** component (Home page, utilities accordion) | Interactive: per-table refresh (admin only, see rule 1), status polling, why a table is stale. |
+| Setup → Decision Tables | One Active table, manually. Refresh worked for Customize Application plus one of Modify All Data, Rule Engine Designer or Salesforce Pricing Design Time User (with a designer set, the user also needed read access to the table's source object); neither admin permission alone worked, with or without read access (rule 1). |
+| `RLM_Refresh_Decision_Tables_Bulk` flow | From Apex or another flow — the only way Apex can reach the refresh action. Measured from a `with sharing` Apex class that starts it as the Manager does: queued for an admin, not for a user with neither admin permission; from `without sharing` Apex it queued for that user (rule 1). |
 
-An **incremental** sync advances only `LastIncrementalSyncDate`. It does **not** move
-`LastSyncDate`, and freshness is measured against the full sync. It also needs
-`isIncrementalSyncEnabled = true`, which **no table this repo ships has** — asking for
-incremental elsewhere returns `Queued` and syncs nothing. Both the Manager and
-`scripts/decision_tables/refresh_decision_table.py` refuse it rather than queue the
-no-op; see `lifecycle-and-refresh.md` → *Refresh*.
+An **incremental** sync advances `LastIncrementalSyncDate` and usually does not move
+`LastSyncDate` (a first incremental was measured stamping both). ⚠ In Release 264 a **request that did not ask for incremental can run as incremental**: unless
+incremental is requested, the platform chooses the type itself (org preference
+`AutoSelectRefreshDT`, whose Setup toggle is an opt-out). So judge a refresh by the
+later of the two stamps; see `lifecycle-and-refresh.md` → *Release 264 chooses the
+refresh type*.
+
+### Wait for fresh tables before pricing
+
+`refresh_all_decision_tables` returns before the tables are fresh. The table refreshes it
+queues finish later (`lifecycle-and-refresh.md` → *Queued is not refreshed*), and so did the
+cost book table, which none of those refreshes names.
+Measured on two fresh 264 `ent-sb0` scratch orgs on 2026-11-11:
+
+- On one, the tier, bundle-adjustment and cost tables stayed Stale for about three minutes after
+  the flow returned, then reached zero Stale.
+- On the other, a quote priced about half a minute after the flow returned got empty volume and
+  cost lookups, while its bundle adjustment applied. The volume step ran and left the price
+  unchanged, the line had no unit cost, and no error was raised.
+
+Why a lookup returns nothing while a refresh runs is not established. Source reading shows each
+refresh's data is kept separately, keyed by table and refresh time, and the superseded copy is
+normally removed after the new one completes (purging is disabled in some paths). It did not show whether a lookup during a refresh reads the
+old, an empty or a partial copy. `[Platform behaviour, traced in part]` Treat the empty result
+above as measured only, and do not assume stale-but-complete data while a refresh is running.
+
+Before pricing, rerun `check_decision_table_freshness` until the tables your pricing reads (here
+the volume tier, bundle adjustment and cost book tables) are no longer Stale.
 
 ## The timing rule
 
@@ -272,40 +283,11 @@ triggering DML. A refresh that fails must not take the contract with it.
    absent from an org where the flag is off, and that is correct, not drift.
 4. Regenerate the CCI reference: `python scripts/ai/generate_cci_reference.py`.
 
-## Platform facts worth not re-discovering
+## Platform facts and worked examples
 
-| Fact | Consequence |
-|---|---|
-| `DecisionTable` is a setup object | Apex DML on it is rejected **at compile time**, so the class will not deploy at all; in-memory test fixtures need `JSON.deserialize`. |
-| `refreshDecisionTable` is Flow/REST-invocable only | Apex bridges through a flow. |
-| `MasterLabel` is a constant | Never a table identifier. |
-| A parent edit does not touch the child's `LastModifiedDate` | Criteria that traverse a lookup cannot be verified from child timestamps alone. |
-| `SourceConditionLogic` is a non-filterable textarea | Cannot be used in a `WHERE`; read it and inspect. It is populated on every table with criteria (the platform writes `"1"`, `"1 AND 2"`), so "not blank" does **not** mean custom logic. |
-| `DecisionTableDataset` / `DecisionTableRecordset` reject aggregates and partial filters | A table's **own** row count is not queryable. Only source counts exist — and those are `USER_MODE`, so a **zero** source count means "nothing *you* can see", never "nothing". |
-| `CalculationMatrix.DecisionMatrixType` joins `Name` ↔ `SetupName` | The only way to tell a Decision Table from a Decision Matrix. |
-| A Trialforce spin inherits the template's `LastSyncDate` | A sync predating `Organization.CreatedDate` proves the table was never built in this org. |
-
-## Examples
-
-**Is this org ready after a build?**
-
-```bash
-cci task run check_decision_table_freshness --org "your-cci-alias"
-```
-
-**Gate a build on it** (only where no data load follows the refresh):
-
-```bash
-cci task run check_decision_table_freshness --org "your-cci-alias" -o param1 strict
-```
-
-**Pricing looks wrong and the data looks right.** Run the check first. A Stale verdict
-naming the object you just edited is the answer; refresh and re-test before debugging
-anything else.
-
-**Adding a rate to an existing card.** `RateCardEntry` feeds several tables. After the
-load, refresh — the check will name every table that went stale, including ones you did
-not know read that object.
+`examples-and-platform-facts.md` holds the platform-facts table (setup-object DML,
+`MasterLabel`, source counts, Trialforce stamps) and worked examples: readiness check, strict
+gate, the table-to-object map, "pricing looks wrong and the data looks right".
 
 ## Validation Checks
 
@@ -313,7 +295,7 @@ not know read that object.
 - `python scripts/ai/skill_manifest.py --check` resolves this skill and its sub-files.
 - `cci task run check_decision_table_freshness --org "your-cci-alias"` reports every table with a
   verdict, and the count matches the `DecisionTable` row count in the org.
-- After `refresh_all_decision_tables`, no table is Stale.
+- After `refresh_all_decision_tables` and its refreshes finish, no table is Stale.
 - A table you deliberately made stale (edit any object it reads) flips to Stale and the
   reason names that object.
 - Any name added to a `dt_*_decision_tables` list resolves to a real `DeveloperName` in
@@ -323,8 +305,15 @@ not know read that object.
 
 - `.cursor/skills/decision-tables/authoring-and-data-model.md` — Tooling setup objects,
   metadata shape, enums, and the definition/data model.
+- `.cursor/skills/decision-tables/discovery.md` — queries that inventory an org's tables.
+- `.cursor/skills/decision-tables/refresh-permissions.md` — who can refresh, by surface and user,
+  and the order-activation flow.
+- `.cursor/skills/decision-tables/qualification-table-refresh.md` — recipe for refreshing the two qualification tables after a rule edit.
+- `.cursor/skills/decision-tables/examples-and-platform-facts.md` — platform facts, worked examples.
 - `.cursor/skills/decision-tables/lifecycle-and-refresh.md` — explicit lifecycle,
-  deployment, upload, refresh, and recipe-table mappings.
+  deployment, upload, refresh, and recipe-table mappings. Its *The CCI refresh tasks*
+  section is the one record of why `manage_decision_tables` and `refresh_dt_*` are built
+  as they are; read it before changing either task.
 - `scripts/decision_tables/README.md` — standalone toolkit commands and safety model.
 - `docs/references/decision-table-api-reference.md` — exhaustive API and error reference.
 - `docs/references/decision-table-examples.md` — CCI operations cookbook.

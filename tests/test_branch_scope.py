@@ -34,24 +34,30 @@ import sys
 import tempfile
 from pathlib import Path
 
+# Run as if outside any git hook. A hook exports GIT_DIR and friends, which would aim every fixture
+# and every script under test at this repository instead of a throwaway one; one fixture once wrote
+# its identity into the developer's .git/config that way (todo 237).
+# GIT_CONFIG* would inject config into every fixture, past GIT_CONFIG_GLOBAL/SYSTEM; the ceiling
+# and discovery variables only narrow where git looks, so they stay.
+for _var in [v for v in os.environ
+             if v in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                      "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+                      "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+             or v.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+    os.environ.pop(_var)
+
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "ai" / "check_branch_scope.py"
 
-_passed = 0
-_failed: list[str] = []
 # What test_documented_count_is_current compared the docs against, so main() can
 # confirm nothing ran after it and left that comparison describing a smaller suite.
 _counted_at = None
 
 
-def check(name, condition, detail=""):
-    global _passed
-    if condition:
-        _passed += 1
-        print(f"  [PASS] {name}")
-    else:
-        _failed.append(f"{name}: {detail}")
-        print(f"  [FAIL] {name}  {detail}")
+from _harness import Harness  # noqa: E402  (tests/ is on sys.path when run directly)
+
+harness = Harness("branch scope")
+check = harness.check
 
 
 # Hermetic git. Without this the suite inherits the developer's global config and
@@ -295,7 +301,7 @@ def test_stacked_on_unmerged(root):
           "PR #1" not in out, out)
 
     print("\n  ...and a branch merely UP TO DATE with base is not stacked")
-    # The release-integration PR (`264` -> `main`) has the base branch itself as
+    # The release-integration PR (`preview/<n>` -> `main`) has the base branch itself as
     # its head. That head is an ancestor of every branch current with base, so
     # without the containment guard this fails every branch in the repo.
     integration = {"number": 3, "headRefName": "base",
@@ -479,6 +485,67 @@ def test_stacked_on_unmerged(root):
     rc, out = run_check(cwd, "--pr", "1", extra_path=bindir)
     check("an unrelated open PR is not reported", rc == 0, f"rc={rc}\n{out}")
 
+    print("\n  ...and a SYNC PR shares only merged work with PRs cut from the other line")
+    # A sync PR: `main` merged into another line (#471 did this). Open PRs that target `main`
+    # were cut from it after its commits landed, so they join the sync branch at a commit that line lacks
+    # -- but that commit is in *their* base, i.e. merged, not theirs to own.
+    git(cwd, "checkout", "--quiet", "-b", "other-line", "base")
+    commit(cwd, "line.txt", "line\n", "merged on the other line")
+    git(cwd, "update-ref", "refs/remotes/origin/other-line", "other-line")
+    git(cwd, "checkout", "--quiet", "-b", "cut-from-line", "other-line")
+    commit(cwd, "cut.txt", "cut\n", "a PR against the other line")
+    git(cwd, "checkout", "--quiet", "-b", "sync", "base")
+    git(cwd, "merge", "--quiet", "--no-ff", "-m", "sync other-line into base", "other-line")
+    sync_head = git(cwd, "rev-parse", "sync")
+    line_pr = {"number": 11, "baseRefName": "other-line", "headRefName": "cut-from-line",
+               "headRefOid": git(cwd, "rev-parse", "cut-from-line"),
+               "title": "a PR against the other line", "isCrossRepository": False}
+    sync_mine = dict(mine, headRefName="sync", headRefOid=sync_head)
+    bindir = stub_gh(cwd, sync_mine, [line_pr])
+    rc, out = run_check(cwd, "--pr", "1", extra_path=bindir)
+    check("a sync PR is not stacked on PRs cut from the line it syncs", rc == 0,
+          f"rc={rc}\n{out}")
+    check("and nothing is printed as stacked", "STACKED" not in out, out)
+
+    print("\n  ...but a branch cut from that PR's UNMERGED commit still is")
+    # The guard must key on the other PR's base, not merely skip PRs on other lines:
+    # a join beyond both bases is unmerged work of theirs and is still a finding.
+    git(cwd, "checkout", "--quiet", "-b", "sync-plus", "cut-from-line")
+    git(cwd, "merge", "--quiet", "--no-ff", "-m", "base into the cut", "base")
+    commit(cwd, "extra.txt", "extra\n", "my own change")
+    plus_mine = dict(mine, headRefName="sync-plus",
+                     headRefOid=git(cwd, "rev-parse", "sync-plus"))
+    bindir = stub_gh(cwd, plus_mine, [line_pr])
+    rc, out = run_check(cwd, "--pr", "1", extra_path=bindir)
+    check("unmerged work of a PR on another line is still reported",
+          rc == 1 and "STACKED  on open PR #11" in out, f"rc={rc}\n{out}")
+
+    print("\n  ...and so is a branch BUILT ON an unmerged base another PR targets")
+    # The other PR's base is not proof of merged work: it may be an integration
+    # branch P = base-B that has merged nowhere. A child PR C targets P; this branch
+    # F = base-B-F targets base. The join B is inside P, but on F's own first-parent
+    # line -- F carries B as its own history, not through a sync merge -- so it is
+    # still unmerged work F must not ship.
+    git(cwd, "checkout", "--quiet", "-b", "integration", "base")
+    commit(cwd, "integ.txt", "integ\n", "unmerged integration work")
+    git(cwd, "update-ref", "refs/remotes/origin/integration", "integration")
+    git(cwd, "checkout", "--quiet", "-b", "child-of-integ", "integration")
+    commit(cwd, "child.txt", "child\n", "a PR against the integration branch")
+    integ_pr = {"number": 12, "baseRefName": "integration",
+                "headRefName": "child-of-integ",
+                "headRefOid": git(cwd, "rev-parse", "child-of-integ"),
+                "title": "a PR against the integration branch",
+                "isCrossRepository": False}
+    git(cwd, "checkout", "--quiet", "-b", "built-on-integ", "integration")
+    commit(cwd, "built.txt", "built\n", "my change on the integration branch")
+    built_mine = dict(mine, headRefName="built-on-integ",
+                      headRefOid=git(cwd, "rev-parse", "built-on-integ"))
+    bindir = stub_gh(cwd, built_mine, [integ_pr])
+    rc, out = run_check(cwd, "--pr", "1", extra_path=bindir)
+    check("work inherited from an unmerged base is still reported",
+          rc == 1 and "STACKED  on open PR #12" in out, f"rc={rc}\n{out}")
+    git(cwd, "checkout", "--quiet", "feature")
+
 
 def test_fetch_before_comparing(root):
     """A stale base hides the finding, so the check must fetch first.
@@ -529,6 +596,54 @@ def test_fetch_before_comparing(root):
     rc, out = run_check(work, "--base", "release/262", "--head", "feature", no_fetch=False)
     check("a slashed local branch is not mistaken for a remote", rc in (0, 1),
           f"rc={rc} — a local branch with a slash was fetched as a remote\n{out}")
+
+
+def test_default_base_is_origin_main(root):
+    """With no --base, the base is origin/main: the permanent role, never a release line.
+
+    The default used to be a numbered branch, which went on comparing every branch against
+    a retired line after the cutover. Not origin/HEAD either: that pointer is clone-local
+    and `git fetch` doesn't refresh it, so an old clone keeps whatever it pointed at. Every
+    other test passes --base explicitly, so this is the only one that drives DEFAULT_BASE.
+    """
+    print("\nNo --base: compare against origin/main, whatever origin/HEAD says")
+    upstream = new_repo(root, "default-upstream")
+    git(upstream, "checkout", "--quiet", "-b", "other")
+    inherited = commit(upstream, "other.txt", "other\n", "work on another line")
+    git(upstream, "checkout", "--quiet", "-b", "main", "base")
+    # Move main first: picked onto the same parent in the same second, the commit would
+    # come out with the same SHA and be an ancestor rather than merged-as-a-copy work.
+    commit(upstream, "moved.txt", "moved\n", "main moves on")
+    git(upstream, "cherry-pick", inherited)
+
+    work = Path(root) / "default-clone"
+    subprocess.run(["git", "clone", "--quiet", str(upstream), str(work)],
+                   capture_output=True, env=GIT_ENV, check=True)
+    git(work, "config", "user.email", "t@example.com")
+    git(work, "config", "user.name", "test")
+    git(work, "config", "commit.gpgsign", "false")
+    git(work, "checkout", "--quiet", "-b", "feature", "origin/other")
+    commit(work, "mine.txt", "mine\n", "my change")
+    # A stale clone-local pointer, as an old clone would have: it must not be followed.
+    git(work, "remote", "set-head", "origin", "other")
+
+    rc, out = run_check(work, "--head", "feature")
+    check("the default base is origin/main", "origin/main" in out, out)
+    check("and work merged into main is found, though origin/HEAD points elsewhere",
+          rc == 1 and "1 of 2 non-merge commit(s)" in out, f"rc={rc}\n{out}")
+
+    # A checkout with no origin/main is a tool error with the fix, not a verdict.
+    git(work, "update-ref", "-d", "refs/remotes/origin/main")
+    rc, out = run_check(work, "--head", "feature")
+    check("a missing origin/main exits 2, not a verdict", rc == 2, f"rc={rc}\n{out}")
+    refspec = "+refs/heads/main:refs/remotes/origin/main"
+    check("and names the command that fetches it", f"git fetch origin {refspec}" in out, out)
+    # The command it names really does recreate origin/main for a --no-fetch rerun, even in a
+    # single-branch clone whose configured refspec doesn't map main.
+    git(work, "config", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/other")
+    git(work, "fetch", "--quiet", "origin", refspec)
+    rc, out = run_check(work, "--head", "feature")
+    check("and that command recreates origin/main", rc == 1, f"rc={rc}\n{out}")
 
 
 def test_exit_code_contract(root):
@@ -628,7 +743,7 @@ def test_documented_count_is_current(root):
     # main() confirms that stayed true: a check added *after* this one would leave
     # the docs stale while this comparison still passed, which is the same
     # silently-stops-covering failure the whole suite is built to refuse.
-    total = _counted_at = _passed + len(_failed) + 1
+    total = _counted_at = len(harness.results) + 1
     pattern = re.compile(r"tests/test_branch_scope\.py`?\s*\((\d+) checks")
     docs = ("scripts/ai/check_branch_scope.py", "scripts/ai/README.md",
             ".cursor/skills/audit-review/SKILL.md")
@@ -650,8 +765,10 @@ def test_documented_count_is_current(root):
 
 def main():
     if not SCRIPT.exists():
-        print(f"error: {SCRIPT} not found")
-        return 2
+        # The script is tracked, so its absence is a defect in the change: a failed check (exit 1),
+        # not exit 2, which pr_gate reads as "no verdict" for the whole stdlib bucket.
+        check("the script under test exists", False, f"{SCRIPT} not found")
+        return harness.finish()
     print("=" * 100)
     print("check_branch_scope.py — branch ownership detection (#264-56)")
     print("=" * 100)
@@ -664,22 +781,18 @@ def main():
         test_empty_branch(root)
         test_stacked_on_unmerged(root)
         test_fetch_before_comparing(root)
+        test_default_base_is_origin_main(root)
         test_exit_code_contract(root)
         test_documented_count_is_current(root)
     print("\n" + "=" * 100)
-    total = _passed + len(_failed)
+    total = len(harness.results)
     if _counted_at is not None and _counted_at != total:
-        print(f"{_passed}/{total} checks passed — but the documented-count check ran "
-              f"against {_counted_at}, so {total - _counted_at} check(s) execute after "
-              f"it and the docs it cleared are stale. Move it last in main().")
-        return 1
-    if _failed:
-        print(f"{_passed}/{total} checks passed — {len(_failed)} FAILED")
-        for failure in _failed:
-            print(f"  - {failure}")
-        return 1
-    print(f"{_passed}/{total} checks passed")
-    return 0
+        # Recorded only when it trips: as a passing check it would add one to the total the
+        # documented count describes.
+        check("the documented-count check runs last in main()", False,
+              f"it ran against {_counted_at}, so {total - _counted_at} check(s) execute after it "
+              "and the docs it cleared are stale")
+    return harness.finish()
 
 
 if __name__ == "__main__":

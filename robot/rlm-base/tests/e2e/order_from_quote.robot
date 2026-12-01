@@ -11,9 +11,7 @@ Documentation     Adds products to a Quote, creates and activates an Order, and 
 ...               Requires a fully provisioned org with qb=true (run prepare_rlm_org first).
 ...
 ...               Run via CCI (no QUOTE_ID override; will create a new Quote if needed).
-...               The robot_* tasks reject --org (issue #320) — select the org first:
-...                 cci org default beta
-...                 cci task run robot_order_from_quote
+...                 cci task run robot_order_from_quote --org beta
 ...               Run Robot directly with an existing Quote:
 ...                 robot --variable QUOTE_ID:<id> robot/rlm-base/tests/e2e/order_from_quote.robot
 Resource          ../../resources/E2ECommon.robot
@@ -31,13 +29,15 @@ ${ORDER_ID}             ${EMPTY}
 
 Order From Quote
     [Documentation]    Adds products via Browse Catalogs, creates and activates an Order,
-    ...    then verifies Assets exist on the Account.
+    ...    then verifies the Order produced Assets.
     [Tags]    e2e    requires_qb
     Skip If    "${QB}" == "false"    Requires qb=true for QuantumBit product catalog
 
+    # The Quote and Order actions (Create Order, Activate) are on the Revenue Cloud app's
+    # record pages; a record URL opened outside it uses another app's page (pack 431).
+    Navigate To App    Revenue Cloud
     # If no Quote was passed in, create one (reset + opp + quote)
     IF    "${QUOTE_ID}" == "${EMPTY}"
-        Navigate To App    Revenue Cloud
         Reset Test Account    ${ACCOUNT_ID}
         ${opp_id}=    Create Opportunity From Account    ${ACCOUNT_ID}
         ${q_id}=    Create Quote From Opportunity    ${opp_id}
@@ -60,8 +60,7 @@ Order From Quote
     Activate Order    ${ORDER_ID}
 
     # Verify assets (async — poll until at least 1 asset exists)
-    Wait Until Keyword Succeeds    ${ASYNC_TIMEOUT}    ${ASYNC_POLL_INTERVAL}
-    ...    Verify Assets Exist On Account    ${ACCOUNT_ID}
+    Wait For Assets From Order    ${ORDER_ID}
     Navigate To Account    ${ACCOUNT_ID}
     Click Record Page Tab    Assets
     Capture Step Screenshot    05_assets_tab

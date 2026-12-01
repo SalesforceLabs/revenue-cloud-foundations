@@ -17,6 +17,7 @@ import sys
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
+from _harness import Harness  # noqa: E402  (tests/ is on sys.path when run directly)
 
 from tasks.expression_set_schema import (  # noqa: E402
     validate_definition,
@@ -29,7 +30,6 @@ from tasks.rlm_expression_set_connect import (  # noqa: E402
     DeleteExpressionSet,
 )
 
-RESULTS = []
 
 
 class _OverlayApplier(ApplyExpressionSetOverlay):
@@ -82,9 +82,8 @@ class _CascadeTask(Connect):
         self.states[record_id] = active
 
 
-def check(name, condition):
-    RESULTS.append((name, bool(condition)))
-    print(f"  [{'PASS' if condition else 'FAIL'}] {name}")
+harness = Harness("validator")
+check = harness.check
 
 
 def _has_error_containing(result, substring):
@@ -301,6 +300,64 @@ def test_shipped_discount_distribution_ships_constants():
         "discount_distribution overlay ships the 4 Constant_DDS_* in addVariables",
         expected.issubset(names),
     )
+
+
+def test_shipped_approval_flags_passes_and_resets_first():
+    # The approval-flags overlay must validate clean, run its reset step before
+    # the three band steps (so a reprice that lowers the discount clears the old
+    # flag), and never write the line Description.
+    path = "datasets/expression_set_overlays/approval_flags.json"
+    if not os.path.exists(path):
+        print("  [SKIP] approval_flags.json not present")
+        return
+    ov = json.load(open(path))
+    r = validate_overlay(ov)
+    check("shipped approval_flags.json validates clean", r.passed and not r.errors)
+    top = [s["name"] for s in ov.get("addSteps", []) if not s.get("parentStep")]
+    check(
+        "approval_flags reset step is the first top-level step",
+        bool(top) and top[0] == "RLMApprovalFlagsReset" and len(top) == 4,
+    )
+    check(
+        "approval_flags steps never reference ItemDescription",
+        "ItemDescription" not in json.dumps(ov.get("addSteps", [])),
+    )
+    steps = {s["name"]: s for s in ov["addSteps"]}
+    reset = steps["RLMApprovalFlagsResetAllLines"]["advancedCondition"]
+    check("approval_flags reset covers blank and set discounts",
+          reset["conditionLogic"] == "1 OR 2" and
+          [c["operator"] for c in reset["criteria"]] == ["IsNull", "IsNotNull"] and
+          all(c["sourceFieldName"] == "ItemDiscountPercentage" for c in reset["criteria"]))
+    variables = {v["name"]: v["value"] for v in ov["addVariables"]}
+    for tier, low, high, level, label in (
+        ("None", None, None, "0", ""),
+        ("Manager", "15", "25", "1", "🟡 Manager"),
+        ("Director", "25", "35", "2", "🟠 Director"),
+        ("VP", "35", "100", "3", "🔴 VP"),
+    ):
+        if low is not None:
+            band = steps[f"RLMApprovalFlags{tier}Band"]["advancedCondition"]
+            check(f"approval_flags {tier} band is [{low}, {high})",
+                  band["conditionLogic"] == "1 AND 2 AND 3" and
+                  [(c["operator"], c.get("value"), c["sourceFieldName"])
+                   for c in band["criteria"]] == [
+                       ("GreaterThanOrEquals", low, "ItemDiscountPercentage"),
+                       ("LessThan", high, "ItemDiscountPercentage"),
+                       ("IsNotNull", None, "ItemDiscountPercentage"),
+                   ])
+        check(f"approval_flags {tier} constants are correct",
+              variables[f"RLMApprovalLevel{tier}"] == level and
+              variables[f"RLMApprovalLabel{tier}"] == label)
+        parameters = {p["name"]: p["value"] for p in
+                      steps[f"RLMApprovalFlagsAssign{tier}"]["customElement"]["parameters"]}
+        check(f"approval_flags {tier} writes both approval outputs",
+              parameters["section-0-input1"] == f"RLMApprovalLevel{tier}" and
+              parameters["section-1-input1"] == f"RLMApprovalLabel{tier}" and
+              parameters["section-0-output"] == "RLM_Approval_Level_Calc__c" and
+              parameters["section-1-output"] == "RLM_Approval__c" and
+              all(json.loads(parameters[f"sectionJsonString{i}"])["whereConditions"][0]
+                  ["value"]["value"] == output for i, output in (
+                      (2, "RLM_Approval_Level_Calc__c"), (3, "RLM_Approval__c"))))
 
 
 def test_reference_facility_quantity_example_passes():
@@ -646,6 +703,350 @@ def test_cascade_deactivate_dry_run_does_not_patch():
         "cascade dry-run does not patch or mutate active state",
         task.patch_calls == [] and task.states == {"PPV_A": True, "PPV_B": True},
     )
+
+
+class _MutationTask(_CascadeTask):
+    """_CascadeTask plus one ExpressionSetVersion ("ESV") for the lifecycle."""
+
+    def __init__(self, plans, esv_active=True, fail_plan_reactivate=False,
+                 fail_version_wait=False, esv_reads_active=False, fail_plan_ids=(),
+                 esv_reactivate_error=None):
+        import logging
+
+        super().__init__(dict(plans, ESV=esv_active))
+        self.fail_plan_reactivate = fail_plan_reactivate
+        self.fail_version_wait = fail_version_wait
+        # Models the stale read that made the deactivation poll time out.
+        self.esv_reads_active = esv_reads_active
+        self.fail_plan_ids = set(fail_plan_ids)
+        self.esv_reactivate_error = esv_reactivate_error
+        self.plan_ids = sorted(plans)
+        # Plan reactivations to fail before they start succeeding.
+        self.plan_reactivate_failures_left = 0
+        self.logs = []
+
+        class _Capture(logging.Handler):
+            def emit(handler, record):
+                self.logs.append(record.getMessage())
+
+        self.logger = logging.getLogger(f"test_mutation_task_{id(self)}")
+        self.logger.addHandler(_Capture())
+        self.logger.setLevel(logging.INFO)
+        self.logger.propagate = False
+        self.org_config = type("Org", (), {"username": "user@example.org"})()
+
+    def _find_referencing_procedure_plans(self, es_def_id):
+        return [{"ProcedurePlanSection": {"ProcedurePlanVersionId": vid}}
+                for vid in self.plan_ids]
+
+    def _soql_query(self, soql):
+        if any(f"'{rid}'" in soql for rid in getattr(self, "missing_ids", ())):
+            return []
+        if self.esv_reads_active and "FROM ExpressionSetVersion" in soql:
+            return [{"Id": "ESV", "IsActive": True}]
+        if getattr(self, "esv_reads_inactive", False) and "FROM ExpressionSetVersion" in soql:
+            return [{"Id": "ESV", "IsActive": False}]
+        return super()._soql_query(soql)
+
+    def _patch_sobject(self, sobject, record_id, payload):
+        if (payload.get("IsActive") and sobject == "ProcedurePlanDefinitionVersion"
+                and (self.fail_plan_reactivate or record_id in self.fail_plan_ids)):
+            raise RuntimeError(f"plan reactivate boom {record_id}")
+        if (payload.get("IsActive") and sobject == "ProcedurePlanDefinitionVersion"
+                and self.plan_reactivate_failures_left):
+            self.plan_reactivate_failures_left -= 1
+            raise RuntimeError(f"plan reactivate blip {record_id}")
+        if sobject == "ExpressionSetVersion" and payload.get("IsActive") is False:
+            self.esv_reads_inactive = False
+        if sobject == "ExpressionSetVersion" and payload.get("IsActive"):
+            if self.esv_reactivate_error:
+                raise RuntimeError(self.esv_reactivate_error)
+            self.esv_reads_active = False
+        super()._patch_sobject(sobject, record_id, payload)
+
+    def _wait_for_version_state(self, version_id, active):
+        if self.fail_version_wait and active is False:
+            raise RuntimeError("version state poll timed out")
+
+    def run(self, activate_after=True, succeed=False):
+        def boom():
+            if not succeed:
+                raise RuntimeError("PATCH boom")
+        try:
+            self._run_connect_mutation(
+                es_def_id="ESD", esv={"Id": "ESV", "IsActive": True}, mutate=boom,
+                dry_run=False, activate_after=activate_after, cascade=True,
+                verb="Import",
+            )
+        except Exception as exc:  # noqa: BLE001 -- the test inspects whatever was raised
+            return exc
+        return None
+
+
+def test_failed_connect_mutation_keeps_procedure_plans_online():
+    # Pack 170: a failed PATCH used to leave the cascaded plan deactivated, which
+    # silently takes pricing offline (plausible numbers, no error).
+    task = _MutationTask({"PPV_A": True})
+    error = task.run()
+    check("failed PATCH still raises", error is not None and "boom" in str(error))
+    check("failed PATCH leaves the expression-set version deactivated",
+          task.states["ESV"] is False)
+    check("failed PATCH reactivates the cascaded procedure plan",
+          task.states["PPV_A"] is True)
+    # Round 13: no activation command for a version a failed PATCH may have
+    # half-written.
+    check("health report names the inactive version without an activation command",
+          any("ExpressionSetVersion ESV: no command" in m for m in task.logs)
+          and not any("--record-id ESV" in m for m in task.logs))
+
+    earlier = _MutationTask({"PPV_A": True, "PPV_B": False})
+    earlier.run()
+    check("an inactive plan version this run did not take down is left as found",
+          earlier.states["PPV_B"] is False)
+    check("it is listed for inspection without a restore command",
+          any("PPV_B" in m and "check which" in m for m in earlier.logs)
+          and not any("--record-id PPV_B" in m for m in earlier.logs))
+
+    reactivate_fails = _MutationTask({"PPV_A": True}, fail_plan_reactivate=True)
+    error2 = reactivate_fails.run(succeed=True)
+    check("the plan restore command targets the org's username",
+          any("--record-id PPV_A" in m and "user@example.org" in m
+              for m in reactivate_fails.logs))
+    check("a failed plan reactivation after a successful mutation still raises",
+          error2 is not None and "plan reactivate boom" in str(error2))
+    check("a failed plan reactivation still prints the plan's restore command",
+          any("--record-id PPV_A" in m for m in reactivate_fails.logs))
+
+    # PR #491 review round 2: the version PATCH lands but its poll times out.
+    unconfirmed = _MutationTask({"PPV_A": True}, fail_version_wait=True)
+    error3 = unconfirmed.run(succeed=True)
+    check("an unconfirmed version deactivation raises",
+          error3 is not None and "timed out" in str(error3))
+    check("an unconfirmed version deactivation restores the version and the plan",
+          unconfirmed.states["ESV"] is True and unconfirmed.states["PPV_A"] is True)
+
+    # PR #491 review round 4: a stale read must not skip the reactivation PATCH.
+    stale = _MutationTask({"PPV_A": True}, fail_version_wait=True, esv_reads_active=True)
+    stale.run(succeed=True)
+    check("a stale read still gets a real version reactivation",
+          stale.states["ESV"] is True)
+
+    # Round 5: a rejected forced reactivation must propagate despite a stale read.
+    rejected = _MutationTask({"PPV_A": True}, fail_version_wait=True,
+                             esv_reads_active=True, esv_reactivate_error="version reactivate boom")
+    error5 = rejected.run(succeed=True)
+    check("a rejected forced reactivation propagates despite a stale active read",
+          error5 is not None and "version reactivate boom" in str(error5))
+    check("plans are still restored after a rejected forced reactivation",
+          rejected.states["PPV_A"] is True)
+    enabled = _MutationTask({}, esv_reactivate_error="An enabled Expression Set Version cannot be updated/deleted.")
+    try:
+        enabled._set_version_active("ESV", True, False, force=True)
+        ok6 = True
+    except Exception:
+        ok6 = False
+    check("a forced PATCH rejected as already enabled is accepted", ok6)
+
+    # Round 6: confirm the version off before restoring plans after a failed PATCH.
+    reenabled = _MutationTask({"PPV_A": True})
+
+    def reenable_then_fail():
+        reenabled.states["ESV"] = True
+        raise RuntimeError("PATCH boom")
+    try:
+        reenabled._run_connect_mutation(
+            es_def_id="ESD", esv={"Id": "ESV", "IsActive": True}, mutate=reenable_then_fail,
+            dry_run=False, activate_after=True, cascade=True, verb="Import")
+    except Exception:  # noqa: BLE001
+        pass
+    check("a version a failed PATCH re-enabled is turned off again",
+          reenabled.states["ESV"] is False)
+    check("the plans are restored once the version is confirmed off",
+          reenabled.states["PPV_A"] is True)
+    # Round 9: if the version can't be confirmed off, the plans stay off and
+    # the report says to deactivate the version before restoring them.
+    stuck = _MutationTask({"PPV_A": True})
+
+    def reenable_and_stick():
+        stuck.states["ESV"] = True
+        stuck.fail_on_deactivate = "ESV"
+        raise RuntimeError("PATCH boom")
+    try:
+        stuck._run_connect_mutation(
+            es_def_id="ESD", esv={"Id": "ESV", "IsActive": True}, mutate=reenable_and_stick,
+            dry_run=False, activate_after=True, cascade=True, verb="Import")
+    except Exception:  # noqa: BLE001
+        pass
+    check("plans stay off when the version can't be confirmed off",
+          stuck.states["PPV_A"] is False)
+    check("the report says to deactivate the unconfirmed version first",
+          any("NOT confirmed inactive" in m for m in stuck.logs)
+          and not any("Restore the plan before reading" in m for m in stuck.logs))
+    # Round 10: a failed PATCH that re-enables the version is turned off even
+    # with no plans to restore, under cascade=False or activate_after=False,
+    # and when the version was off before the run.
+    for label, plans, kw, was_active in (
+        ("with no referencing plans", {}, {"cascade": True, "activate_after": True}, True),
+        ("under cascade=False", {"PPV_A": True}, {"cascade": False, "activate_after": True}, True),
+        ("under activate_after=False", {"PPV_A": True}, {"cascade": True, "activate_after": False}, True),
+        ("when it was off before the run", {}, {"cascade": True, "activate_after": True}, False),
+    ):
+        task10 = _MutationTask(plans, esv_active=was_active)
+
+        def reenable10(task10=task10):
+            task10.states["ESV"] = True
+            raise RuntimeError("PATCH boom")
+        try:
+            task10._run_connect_mutation(
+                es_def_id="ESD", esv={"Id": "ESV", "IsActive": was_active}, mutate=reenable10,
+                dry_run=False, verb="Import", **kw)
+        except Exception:  # noqa: BLE001
+            pass
+        check(f"a version a failed PATCH re-enabled is turned off {label}",
+              task10.states["ESV"] is False)
+    stuck10 = _MutationTask({})
+
+    def reenable_and_stick10():
+        stuck10.states["ESV"] = True
+        stuck10.fail_on_deactivate = "ESV"
+        raise RuntimeError("PATCH boom")
+    try:
+        stuck10._run_connect_mutation(
+            es_def_id="ESD", esv={"Id": "ESV", "IsActive": True}, mutate=reenable_and_stick10,
+            dry_run=False, activate_after=True, cascade=True, verb="Import")
+    except Exception:  # noqa: BLE001
+        pass
+    check("an unconfirmed version is flagged even with no plans involved",
+          any("NOT confirmed inactive" in m for m in stuck10.logs)
+          and not any("are active" in m for m in stuck10.logs))
+    # Round 11: a record whose state read returns no row is reported as
+    # unknown, never as active.
+    for label, missing in (("plan", {"PPV_A"}), ("version", {"ESV"})):
+        task11 = _MutationTask({"PPV_A": True})
+        task11.missing_ids = missing
+        task11._report_procedure_health("ESD", "ESV", taken_down=["PPV_A"],
+                                        version_taken_down=True)
+        check(f"a {label} with no state row is reported as unknown, not active",
+              any("could not read the state" in m and next(iter(missing)) in m
+                  for m in task11.logs)
+              and not any("are active" in m for m in task11.logs))
+    # A plan this run took down is read even if no option references it any more.
+    task12 = _MutationTask({"PPV_A": True})
+    task12.states["PPV_A"] = False
+    task12.plan_ids = []
+    task12._report_procedure_health("ESD", "ESV", taken_down=["PPV_A"],
+                                    version_taken_down=False)
+    check("a plan this run took down is reported even when no longer referenced",
+          any("--record-id PPV_A" in m for m in task12.logs))
+    # Round 12: version off before the run, plan active; the failed PATCH
+    # re-enables the version and it can't be turned off. The plan must not keep
+    # routing pricing to it, and gets a restore command.
+    pre_off12 = _MutationTask({"PPV_A": True}, esv_active=False)
+
+    def reenable_and_stick12():
+        pre_off12.states["ESV"] = True
+        pre_off12.fail_on_deactivate = "ESV"
+        raise RuntimeError("PATCH boom")
+    try:
+        pre_off12._run_connect_mutation(
+            es_def_id="ESD", esv={"Id": "ESV", "IsActive": False}, mutate=reenable_and_stick12,
+            dry_run=False, activate_after=True, cascade=True, verb="Import")
+    except Exception:  # noqa: BLE001
+        pass
+    check("an active plan is taken off when an unconfirmed version can't be turned off",
+          pre_off12.states["PPV_A"] is False)
+    check("the plan it took off gets a restore command",
+          any("--record-id PPV_A" in m for m in pre_off12.logs))
+    # Round 13: the emergency shutdown keeps the plans it turned off even when
+    # another plan fails, and names them for restore.
+    pre_off13 = _MutationTask({"PPV_A": True, "PPV_B": True}, esv_active=False)
+
+    def reenable_and_stick13():
+        pre_off13.states["ESV"] = True
+        pre_off13.fail_on_deactivate = "ESV"
+        raise RuntimeError("PATCH boom")
+    real_patch = pre_off13._patch_sobject
+
+    def patch13(sobject, record_id, payload):
+        if record_id == "PPV_A" and payload.get("IsActive") is False:
+            raise RuntimeError("plan deactivate boom PPV_A")
+        return real_patch(sobject, record_id, payload)
+    pre_off13._patch_sobject = patch13
+    try:
+        pre_off13._run_connect_mutation(
+            es_def_id="ESD", esv={"Id": "ESV", "IsActive": False}, mutate=reenable_and_stick13,
+            dry_run=False, activate_after=True, cascade=True, verb="Import")
+    except Exception:  # noqa: BLE001
+        pass
+    check("the emergency shutdown doesn't roll back a plan it turned off",
+          pre_off13.states["PPV_A"] is True and pre_off13.states["PPV_B"] is False)
+    check("the plan it turned off gets a restore command",
+          any("--record-id PPV_B" in m for m in pre_off13.logs))
+    # Round 7: a stale false read must not skip the deactivation.
+    stale_off = _MutationTask({"PPV_A": True})
+
+    def reenable_with_stale_read():
+        stale_off.states["ESV"] = True
+        stale_off.esv_reads_inactive = True
+        raise RuntimeError("PATCH boom")
+    try:
+        stale_off._run_connect_mutation(
+            es_def_id="ESD", esv={"Id": "ESV", "IsActive": True}, mutate=reenable_with_stale_read,
+            dry_run=False, activate_after=True, cascade=True, verb="Import")
+    except Exception:  # noqa: BLE001
+        pass
+    check("a re-enabled version behind a stale false read is really turned off",
+          stale_off.states["ESV"] is False)
+    plan_fails = _MutationTask({"PPV_A": True}, fail_plan_ids={"PPV_A"})
+    error7 = plan_fails.run()
+    check("a plan restore failure after a failed PATCH is in the raised error",
+          error7 is not None and "recovery also failed" in str(error7) and "PPV_A" in str(error7))
+
+    # Round 8: the cascade turns PPV_A off, fails on PPV_B and can't roll PPV_A
+    # back. The partial IDs must still reach recovery and the health report.
+    partial = _MutationTask({"PPV_A": True, "PPV_B": True}, fail_plan_ids={"PPV_A"})
+    partial.fail_on_deactivate = "PPV_B"
+    error8 = partial.run()
+    check("a failed cascade rollback still raises", error8 is not None)
+    check("a plan the failed cascade left off gets a restore command",
+          any("--record-id PPV_A" in m for m in partial.logs))
+    check("nothing was written, so the report doesn't warn of a half-written version",
+          any("Restore the plan before reading" in m for m in partial.logs)
+          and not any("NOT confirmed inactive" in m for m in partial.logs))
+    blip = _MutationTask({"PPV_A": True, "PPV_B": True})
+    blip.fail_on_deactivate = "PPV_B"
+    blip.plan_reactivate_failures_left = 1
+    blip.run()
+    check("recovery retries a plan the failed cascade rollback left off",
+          blip.states["PPV_A"] is True)
+
+    # Round 4: one failing plan must not stop the next.
+    multi = _MutationTask({"PPV_A": True, "PPV_B": True}, fail_plan_ids={"PPV_A"})
+    error4 = multi.run(succeed=True)
+    check("one failing plan does not stop the next from being reactivated",
+          multi.states["PPV_B"] is True)
+    check("the failing plan is named in the raised error",
+          error4 is not None and "PPV_A" in str(error4))
+
+    # Round 4: an already-inactive version is reported as such, not as active.
+    pre_off = _MutationTask({"PPV_A": True}, esv_active=False)
+    try:
+        pre_off._run_connect_mutation(
+            es_def_id="ESD", esv={"Id": "ESV", "IsActive": False},
+            mutate=lambda: (_ for _ in ()).throw(RuntimeError("PATCH boom")),
+            dry_run=False, activate_after=True, cascade=True, verb="Import",
+        )
+    except RuntimeError:
+        pass
+    check("an already-inactive version is not reported as active",
+          not any("are active" in m for m in pre_off.logs))
+    check("an already-inactive version is reported as it was before the run",
+          any("as it was before this run" in m for m in pre_off.logs))
+
+    kept_off = _MutationTask({"PPV_A": True})
+    kept_off.run(activate_after=False)
+    check("activate_after=False leaves the cascaded plan off after a failure",
+          kept_off.states["PPV_A"] is False)
 
 
 def test_valid_overlay_passes():
@@ -1191,6 +1592,48 @@ def test_delete_rollback_restores_es_version_when_delete_fails():
     )
 
 
+def test_delete_rollback_retries_plans_a_failed_cascade_left_off():
+    # Round 8: when the cascade's own rollback fails, it raises before
+    # returning; the delete rollback must still retry the plans it left off.
+    import logging
+
+    # The module's own symbol, so the suite still runs without CumulusCI.
+    from tasks.rlm_expression_set_connect import TaskOptionsError
+
+    class _DeleteTask(DeleteExpressionSet):
+        def __init__(self):
+            self.logger = logging.getLogger("test_delete_partial_cascade")
+            self.logger.addHandler(logging.NullHandler())
+            self.options = {"expression_set_api_name": "ESX", "confirm": True,
+                            "dry_run": False}
+            self.calls = []
+
+        def _get_expression_set_id(self, api_name):
+            return "ES_ID"
+
+        def _get_expression_set_definition_id(self, api_name):
+            return "ESD_ID"
+
+        def _resolve_version_by_es_id(self, es_id):
+            return {"Id": "ESV_ID", "IsActive": True}
+
+        def _cascade_deactivate_procedure_plans(self, es_def_id, dry_run):
+            error = TaskOptionsError("cascade and rollback failed")
+            error.left_inactive = ["PPDV_1"]
+            raise error
+
+        def _cascade_reactivate_procedure_plans(self, vids, dry_run):
+            self.calls.append(("cascade_reactivate", tuple(vids)))
+
+    task = _DeleteTask()
+    try:
+        task._run_task()
+    except TaskOptionsError:
+        pass
+    check("delete rollback retries a plan the failed cascade left off",
+          task.calls == [("cascade_reactivate", ("PPDV_1",))])
+
+
 def test_delete_rollback_skips_es_reactivation_when_already_inactive():
     # If the ES version was inactive before the delete attempt, the rollback
     # must NOT activate it (we never deactivated it ourselves).
@@ -1554,16 +1997,1074 @@ def test_overlay_content_conflict_and_readback():
 
 
 
+class _LabelTask(Connect):
+    """Bare instance with an in-memory ESV/ESDV for label-preservation tests.
+
+    Only HTTP is faked: the real ``_patch_expression_set_via_connect`` runs
+    (against a stubbed ``requests``) so the tests exercise the same
+    clobber-flag path production does.
+    """
+
+    def __init__(self, labels, active=True, tooling_patch_fails=False, options=None):
+        import logging
+
+        self.logger = logging.getLogger("test_label_task")
+        self.logger.addHandler(logging.NullHandler())
+        self.options = dict(options or {})
+        self.active = active
+        self.tooling_patch_fails = tooling_patch_fails
+        self.steps = [{"name": n, "label": l} for n, l in labels.items()]
+        self.events = []
+
+    # activation
+    def _set_version_active(self, version_id, active, dry_run, *, force=False):
+        self.events.append(("active", active))
+        self.active = active
+
+    def _wait_for_version_state(self, version_id, active):
+        pass
+
+    def _soql_query(self, soql):
+        return [{"Id": "9QMx", "ApiName": "V1", "IsActive": self.active, "VersionNumber": 1}]
+
+    # Tooling
+    def _tooling_request(self, method, path, payload=None):
+        if method == "GET" and path.startswith("query"):
+            return {"records": [{"Id": "9QBx"}]}
+        if method == "GET":
+            return {"Metadata": {"steps": [dict(s) for s in self.steps],
+                                 "urls": {"x": "y"}}}
+        self.events.append(("tooling_patch", self.active))
+        if self.tooling_patch_fails:
+            raise RuntimeError("simulated Tooling failure")
+        if "urls" in payload["Metadata"]:
+            raise RuntimeError("urls must be stripped")
+        self.steps = [dict(s) for s in payload["Metadata"]["steps"]]
+        return {}
+
+    # Connect PATCH: the real helper, with requests stubbed to "succeed" and
+    # the platform side effect of resetting every label to its name.
+    def connect_patch(self, add=()):
+        import tasks.rlm_expression_set_connect as mod
+
+        class _Resp:
+            ok = True
+            content = b""
+
+        real = mod.requests.patch
+        mod.requests.patch = lambda *a, **k: _Resp()
+        try:
+            type(self)._base_url = "https://x/services/data/v68.0"
+            type(self)._headers = {}
+            self._patch_expression_set_via_connect("9QLx", {})
+        finally:
+            mod.requests.patch = real
+        self.steps = [{"name": s["name"], "label": s["name"]} for s in self.steps]
+        self.steps += [{"name": n, "label": n} for n in add]
+
+    def run(self, mutate, **kw):
+        self._run_connect_mutation(
+            es_def_id="9QAx", esv={"Id": "9QMx", "ApiName": "V1",
+                                   "IsActive": self.active, "VersionNumber": 1},
+            mutate=mutate, dry_run=kw.pop("dry_run", False),
+            activate_after=kw.pop("activate_after", True), cascade=kw.pop("cascade", False),
+            verb="test", **kw,
+        )
+
+    def label(self, name):
+        return next(s["label"] for s in self.steps if s["name"] == name)
+
+
+def test_connect_mutation_restores_clobbered_labels():
+    task = _LabelTask({"GetPrices": "Get Prices", "Map": "Map Line Item"})
+    task.run(lambda: task.connect_patch(add=["NewStep"]),
+             extra_labels={"NewStep": "New Step"})
+    check("labels restored after Connect PATCH",
+          task.label("GetPrices") == "Get Prices" and task.label("Map") == "Map Line Item")
+    check("overlay labels applied to added steps", task.label("NewStep") == "New Step")
+    check("one deactivate/relabel/reactivate cycle",
+          task.events == [("active", False), ("tooling_patch", False), ("active", True)])
+
+
+def test_connect_mutation_labels_follow_requested_version():
+    # An overlay aimed at a draft cycles the active version (esv) but must
+    # capture and restore the DRAFT's labels, resolved by its VersionNumber.
+    class TwoVersionTask(_LabelTask):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.esdv_versions = []
+
+        def _resolve_esdv_id(self, es_def_id, version_number=None):
+            self.esdv_versions.append(version_number)
+            return "9QBx"
+
+    task = TwoVersionTask({"A": "A Label"})
+    task.run(lambda: task.connect_patch(),
+             label_esv={"Id": "9QMd", "ApiName": "V2", "IsActive": False,
+                        "VersionNumber": 2})
+    # The full-graph PATCH relabels every version, so both are captured and
+    # restored (V1 then V2), not just the edited draft.
+    check("labels captured and restored on every version",
+          task.esdv_versions == [1, 2, 1, 2] and task.label("A") == "A Label")
+
+    listed = TwoVersionTask({"A": "A Label"})
+    listed.run(lambda: listed.connect_patch(),
+               label_versions=[{"Id": "9QMx", "VersionNumber": 1},
+                               {"Id": "9QMd", "VersionNumber": 2},
+                               {"Id": "9QMe", "VersionNumber": 3}])
+    check("label_versions covers every listed version",
+          listed.esdv_versions == [1, 2, 3, 1, 2, 3])
+
+    class ExtraLabelTask(TwoVersionTask):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.restored = []
+
+        def _restore_step_labels(self, *, es_def_id, esv, labels):
+            self.restored.append((esv["VersionNumber"], dict(labels)))
+            return True
+
+    extra = ExtraLabelTask({"A": "A Label"})
+    extra.run(lambda: extra.connect_patch(), extra_labels={"New": "New Step"},
+              label_esv={"Id": "9QMd", "VersionNumber": 2})
+    check("overlay labels go only to the edited version",
+          extra.restored == [(1, {"A": "A Label"}),
+                             (2, {"A": "A Label", "New": "New Step"})])
+
+
+def test_overlay_multi_version_target_and_name_guard():
+    # Todo pack 172, live round 3 (264, 2026-11-25): with no version named, the
+    # overlay edited the GET's first (draft) version while the lifecycle cycled the
+    # executing one; and a PATCH whose versions share a name is rejected.
+    import logging
+    from copy import deepcopy
+    from tasks.rlm_expression_set_connect import TaskOptionsError
+
+    def run(v1_name, options=None, v1_active=False, v2_get_api="C_V2"):
+        rows = [{"Id": "9QM1", "ApiName": "C_V1", "Name": v1_name, "IsActive": v1_active,
+                 "VersionNumber": 1, "Rank": 1},
+                {"Id": "9QM2", "ApiName": "C_V2", "Name": "C V2", "IsActive": True,
+                 "VersionNumber": 2, "Rank": 2}]
+        get_names = {"C_V1": "C V2" if v1_name == "C V2" else "C V1", "C_V2": "C V2"}
+        # v2_get_api: the apiName the GET serves for V2 (a stale clone name when it
+        # differs from the sObject ApiName).
+        definition = {"apiName": "C", "versions": [
+            {"apiName": get_api, "name": get_names[api], "id": rid, "versionNumber": n,
+             "steps": [{"name": "S", "description": "old"}], "variables": []}
+            for api, get_api, rid, n in (("C_V1", "C_V1", "9QM1", 1),
+                                         ("C_V2", v2_get_api, "9QM2", 2))]}
+        seen = {"writes": [], "edited": [], "warnings": []}
+        task = object.__new__(ApplyExpressionSetOverlay)
+        task.logger = logging.getLogger("test_overlay_multi_version")
+        task.logger.warning = lambda msg, *args: seen["warnings"].append(msg % args)
+        task.org_config = type("Org", (), {"username": "user@org.test",
+                                           "access_token": "NOT-THIS"})()
+        task.options = {"overlay_file": "unused", **(options or {})}
+        task._load_overlay = lambda: {"expressionSetApiName": "C",
+                                      "updateSteps": [{"name": "S", "description": "new"}]}
+        task._preflight_validate_overlay = lambda overlay: None
+        task._get_expression_set_id = lambda name: "9QLx"
+        task._get_expression_set_definition_id = lambda name: "9QAx"
+        task._resolve_version_by_es_id = lambda es_id: dict(rows[1])
+        task._get_expression_set_via_connect = lambda es_id: deepcopy(definition)
+        task._preflight_validate_overlay_against_definition = lambda *a: None
+        task._list_versions = lambda es_id: [dict(r) for r in rows]
+        task._preflight_validate_definition = lambda *a, **k: None
+        task._ensure_resource_initialization_type = (
+            lambda *a: seen["writes"].append("resourceInitializationType"))
+        task._run_connect_mutation = lambda **kw: seen["writes"].append("mutation")
+        real_apply = task._apply_overlay
+
+        def recording_apply(defn, overlay):
+            out = real_apply(defn, overlay)
+            seen["edited"] = [v["apiName"] for v in out["versions"]
+                              if v["steps"][0]["description"] == "new"]
+            seen["edited_numbers"] = [v.get("versionNumber") for v in out["versions"]
+                                      if v["steps"][0]["description"] == "new"]
+            return out
+
+        task._apply_overlay = recording_apply
+        try:
+            task._run_task()
+            seen["error"] = None
+        except TaskOptionsError as exc:
+            seen["error"] = str(exc)
+        return seen
+
+    ok = run("C V1")
+    check("CCI overlay with no version edits the executing version, not the GET's first",
+          ok["error"] is None and ok["edited"] == ["C_V2"]
+          and ok["writes"] == ["resourceInitializationType", "mutation"])
+    check("CCI overlay: the executing version listed second in the GET is not a "
+          "stale-name warning, and no version warning when it is the target",
+          ok["warnings"] == [])
+    named = run("C V1", {"version_api_name": "C_V1"})
+    check("CCI overlay edits an explicitly named version, warning that it does not run",
+          named["error"] is None and named["edited"] == ["C_V1"]
+          and any("C_V2 is the executing version" in w for w in named["warnings"]))
+    stale = object.__new__(ApplyExpressionSetOverlay)
+    stale_warnings = []
+    stale.logger = logging.getLogger("test_overlay_stale_name")
+    stale.logger.warning = lambda msg, *args: stale_warnings.append(msg % args)
+    stale._check_version_name_consistency(
+        "9QLx", {"ApiName": "C_V3"}, {"versions": [{"apiName": "C_V1"}, {"apiName": "C_V2"}]})
+    check("a GET that lacks the target's apiName still warns of a stale clone name",
+          len(stale_warnings) == 1 and "C_V3" in stale_warnings[0])
+    clash = run("C V2")
+    check("CCI overlay refuses versions sharing a name before any write",
+          clash["error"] is not None and "both carry the name" in clash["error"]
+          and clash["writes"] == [])
+    stale = run("C V1", v2_get_api="C_OLD_CLONE")
+    check("CCI overlay finds the executing version by VersionNumber when the GET "
+          "serves a stale clone name",
+          stale["error"] is None and stale["edited"] == ["C_OLD_CLONE"])
+    # A stale name that repeats another version's apiName: still the block by number.
+    dup = run("C V1", v2_get_api="C_V1")
+    check("CCI overlay edits the executing version's block by number even when its "
+          "stale GET name repeats another version's",
+          dup["error"] is None and dup["edited_numbers"] == [2])
+    both = run("C V1", v1_active=True)
+    check("CCI overlay refuses before any write while another version is active",
+          both["error"] is not None and "rewrite C_V1 while active" in both["error"]
+          and both["writes"] == [])
+    check("CCI overlay: the deactivate command names the org's username, never the token",
+          both["error"] is not None and "activate_expression_set.py --target-org "
+          "user@org.test --expression-set C --version C_V1 --deactivate --no-cascade "
+          "--confirm" in both["error"] and "NOT-THIS" not in both["error"])
+
+
+def test_label_restore_failure_prints_a_runnable_relabel_command():
+    # A failed CCI label restore prints a relabel_expression_set.py command that
+    # runs as printed: the org's username, the set, the version, and a labels file
+    # holding only the steps the version still has.
+    import json as _json
+    import logging
+    import re as _re
+    from pathlib import Path
+
+    warnings = []
+    task = object.__new__(ApplyExpressionSetOverlay)
+    task.logger = logging.getLogger("test_label_restore_hint")
+    task.logger.warning = lambda msg, *args: warnings.append(msg % args)
+    task.org_config = type("Org", (), {"username": "user@org.test",
+                                       "access_token": "NOT-THIS"})()
+    task._soql_query = lambda q: ([{"DeveloperName": "ESX"}]
+                                  if "FROM ExpressionSetDefinition" in q else [])
+    task._resolve_esdv_id = lambda es_def_id, number: "9QBx"
+    task._get_step_metadata = lambda esdv_id: {
+        "steps": [{"name": "A", "label": "A"}, {"name": "B", "label": "B"}]}
+
+    def fail(*a, **k):
+        raise RuntimeError("tooling boom")
+
+    task._tooling_request = fail
+    # The cycled version ends active (activate_after), a draft stays inactive.
+    task._label_final_active = {"9QMv": True, "9QMd": False}
+    ok = task._restore_step_labels(
+        es_def_id="9QAx", esv={"Id": "9QMv", "ApiName": "ESX_V1", "VersionNumber": 1,
+                               "IsActive": True},
+        labels={"A": "A Label", "Gone": "Gone Label"})
+    hint = warnings[0] if warnings else ""
+    found = _re.search(r"relabel_expression_set\.py --target-org user@org\.test "
+                       r"--expression-set ESX --version ESX_V1 --labels-file (\S+) "
+                       r"--no-cascade --confirm", hint)
+    saved = _json.loads(Path(found.group(1)).read_text()) if found else None
+    check("CCI label-restore failure prints a complete relabel command with the "
+          "surviving labels, and never the token",
+          ok is False and saved == {"A": "A Label"} and "NOT-THIS" not in hint)
+    if found:
+        Path(found.group(1)).unlink()
+    task._restore_step_labels(
+        es_def_id="9QAx", esv={"Id": "9QMd", "ApiName": "ESX_V2", "VersionNumber": 2,
+                               "IsActive": False},
+        labels={"A": "A Label"})
+    draft_hint = warnings[1] if len(warnings) > 1 else ""
+    found_draft = _re.search(r"--version ESX_V2 --labels-file (\S+) --no-activate "
+                             r"--no-cascade --confirm", draft_hint)
+    check("CCI: a failed restore on a version that ends inactive adds --no-activate",
+          found_draft is not None)
+    if found_draft:
+        Path(found_draft.group(1)).unlink()
+
+
+def test_import_replace_restores_every_version():
+    # A replace import PATCHes the full graph, which relabels every version of
+    # the set, so the task hands all of them to _run_connect_mutation.
+    import json as _json
+    import logging
+    import tempfile as _tempfile
+    from tasks.rlm_expression_set_connect import ImportExpressionSet
+
+    versions = [{"Id": "9QMa", "ApiName": "V1", "Name": "V1", "IsActive": True,
+                 "VersionNumber": 1},
+                {"Id": "9QMd", "ApiName": "V2", "Name": "V2", "IsActive": False,
+                 "VersionNumber": 2}]
+    seen = {}
+    task = object.__new__(ImportExpressionSet)
+    task.logger = logging.getLogger("test_import_replace")
+    task._preflight_validate_definition = lambda payload: None
+    task._soql_query = lambda q: [{"Id": "9QAx"}]
+    task._get_expression_set_id = lambda name: "9QLx"
+    task._resolve_version_by_es_id = lambda es_id: versions[0]
+    task._ensure_resource_initialization_type = lambda *a: None
+    task._list_versions = lambda es_id: list(versions)
+    task._run_connect_mutation = lambda **kw: seen.update(kw)
+    with _tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+        _json.dump({"apiName": "TEST", "versions": [{"apiName": "V1"}]}, fh)
+    task.options = {"input_file": fh.name}
+    task._run_task()
+    os.unlink(fh.name)
+    check("import replace passes every version for label restore",
+          seen.get("label_versions") == versions)
+
+
+# ramp264's RLM_DefaultPricingProcedure version chain (todo packs 172/175): three
+# versions active at once; the highest-numbered active one (v40) executes.
+RAMP264_VERSIONS = [
+    {"Id": "9QM1", "ApiName": "RLM_DefaultPricingProcedure_V1", "IsActive": True, "VersionNumber": 1},
+    {"Id": "9QM2", "ApiName": "RLM_DefaultPricingProcedure_RLM_Rev_Mgmt_Def_and_Promo_Price_Proc_v20",
+     "IsActive": False, "VersionNumber": 2},
+    {"Id": "9QM3", "ApiName": "RLM_DefaultPricingProcedure_RLM_Rev_Mgmt_Def_and_Partner_Price_Proc_v30",
+     "IsActive": True, "VersionNumber": 3},
+    {"Id": "9QM4", "ApiName": "RLM_DefaultPricingProcedure_RLM_Rev_Mgmt_Def_Partner_Price_and_Ramp_v40",
+     "IsActive": True, "VersionNumber": 4},
+]
+
+
+def test_resolve_version_targets_the_executing_version():
+    # Todo pack 172: the CCI tasks' default target is the executing version (the
+    # shared resolver: highest Rank among active versions in their date window),
+    # not merely the highest-numbered active one.
+    import logging
+
+    rows = [dict(v, Rank=r) for v, r in zip(RAMP264_VERSIONS, (9, 2, 3, 4))]
+    queries, logs = [], []
+    task = object.__new__(Connect)
+    task.logger = logging.getLogger("test_resolve_executing")
+    task.logger.handlers[:] = []
+
+    class _Capture(logging.Handler):
+        def emit(handler, record):
+            logs.append(record.getMessage())
+    task.logger.addHandler(_Capture())
+    task.logger.propagate = False
+    task._soql_query = lambda q: (queries.append(q), rows)[1]
+    chosen = task._resolve_version_by_es_id("9QLx")
+    check("CCI: the default target follows Rank (v1 with Rank 9, not v40)",
+          chosen["Id"] == "9QM1" and "Rank" in queries[0])
+    check("CCI: several active versions and the Rank/VersionNumber disagreement are warned",
+          any("the executing one" in m for m in logs)
+          and any("highest VersionNumber" in m for m in logs))
+    task._soql_query = lambda q: [dict(RAMP264_VERSIONS[0], EndDateTime="soon")]
+    try:
+        task._resolve_version_by_es_id("9QLx")
+        bad = None
+    except Exception as exc:  # noqa: BLE001 -- the test inspects what was raised
+        bad = exc
+    check("CCI: an unreadable version date fails with a clear error",
+          bad is not None and "soon" in str(bad))
+
+
+def test_null_rank_active_version_is_not_cycled():
+    # Todo pack 172: activating a version through the API needs a Rank ("Enter a
+    # valid rank to enable …", measured on 264), so the CCI activation cycle
+    # refuses an active null-Rank version before any write.
+    task = _MutationTask({"PPV_A": True})
+    calls = []
+    try:
+        task._run_connect_mutation(
+            es_def_id="ESD", esv={"Id": "ESV", "IsActive": True, "Rank": None},
+            mutate=lambda: calls.append("mutate"), dry_run=False,
+            activate_after=True, cascade=True, verb="Import",
+        )
+        error = None
+    except Exception as exc:  # noqa: BLE001 -- the test inspects what was raised
+        error = exc
+    check("CCI: an active null-Rank version is refused before any write",
+          error is not None and "Enter a valid rank" in str(error)
+          and calls == [] and task.patch_calls == []
+          and task.states == {"PPV_A": True, "ESV": True})
+    ok = _MutationTask({"PPV_A": True})
+    ok._run_connect_mutation(
+        es_def_id="ESD", esv={"Id": "ESV", "IsActive": True, "Rank": 1},
+        mutate=lambda: None, dry_run=False, activate_after=True, cascade=True,
+        verb="Import",
+    )
+    check("CCI: a ranked active version cycles as before",
+          ok.states == {"PPV_A": True, "ESV": True} and ok.patch_calls != [])
+
+
+def test_delete_refuses_an_active_null_rank_version():
+    # Todo pack 172: a failed whole-set DELETE rolls back by reactivating the
+    # version, which the platform refuses without a Rank, so the task refuses an
+    # active null-Rank version before any write.
+    import logging
+
+    from tasks.rlm_expression_set_connect import TaskOptionsError
+
+    class _DeleteTask(DeleteExpressionSet):
+        def __init__(self):
+            self.logger = logging.getLogger("test_delete_null_rank")
+            self.logger.addHandler(logging.NullHandler())
+            self.options = {"expression_set_api_name": "ESX", "confirm": True,
+                            "dry_run": False}
+            self.org_config = type("Org", (), {"username": "user@org.test",
+                                               "access_token": "NOT-THIS"})()
+            self.calls = []
+
+        def _get_expression_set_id(self, api_name):
+            return "ES_ID"
+
+        def _get_expression_set_definition_id(self, api_name):
+            return "ESD_ID"
+
+        def _resolve_version_by_es_id(self, es_id):
+            return {"Id": "ESV_ID", "ApiName": "ESX_V1", "IsActive": True, "Rank": None}
+
+        def __getattr__(self, name):
+            # Any other task method reached would be a write path.
+            if name.startswith("_"):
+                return lambda *a, **k: self.calls.append(name)
+            raise AttributeError(name)
+
+    task = _DeleteTask()
+    try:
+        task._run_task()
+        error = None
+    except TaskOptionsError as exc:
+        error = exc
+    check("CCI delete: an active null-Rank version is refused before any write",
+          error is not None and "Delete refused" in str(error)
+          and "Enter a valid rank" in str(error) and task.calls == [])
+    check("CCI delete: the remedy commands name the org's username, never the token",
+          error is not None and "--target-org user@org.test --expression-set ESX "
+          "--version ESX_V1 --deactivate --no-cascade --confirm" in str(error)
+          and "NOT-THIS" not in str(error) and "<" not in str(error))
+
+    # The lifecycle's own check (a caller that skipped its pre-check) fills them too,
+    # reading the set's DeveloperName from the definition.
+    cycle = _MutationTask({"PPV_A": True})
+    cycle.org_config = type("Org", (), {"username": "user@org.test"})()
+    plain_query = cycle._soql_query
+    cycle._soql_query = lambda q: ([{"DeveloperName": "ESX_Set"}]
+                                   if "FROM ExpressionSetDefinition" in q else plain_query(q))
+    try:
+        cycle._run_connect_mutation(
+            es_def_id="ESD", esv={"Id": "ESV", "ApiName": "ESX_V1", "IsActive": True,
+                                  "Rank": None},
+            mutate=lambda: None, dry_run=False, activate_after=True, cascade=True,
+            verb="Import")
+        backstop = ""
+    except TaskOptionsError as exc:
+        backstop = str(exc)
+    check("CCI lifecycle refusal: commands carry the org's username and the set's name",
+          "--target-org user@org.test --expression-set ESX_Set --version ESX_V1 "
+          "--deactivate --no-cascade --confirm" in backstop
+          and "sf data update" not in backstop)
+
+
+def test_patch_sobject_row_lock_by_error_code():
+    # Todo pack 226: the CCI PATCH retries UNABLE_TO_LOCK_ROW wherever it appears in
+    # the error (the errorCode, or a message wrapping it), like the toolkit engine;
+    # these writes are idempotent field sets, so a retry is safe.
+    import json as _json
+    import logging
+    import tasks.rlm_expression_set_connect as mod
+
+    class _Resp:
+        def __init__(self, status, body):
+            self.status_code, self.text = status, _json.dumps(body) if body else ""
+
+    class _PatchTask(Connect):
+        _base_url = "https://x/services/data/v68.0"
+        _headers = {}
+
+        def __init__(self):
+            self.logger = logging.getLogger("test_patch_row_lock")
+            self.logger.addHandler(logging.NullHandler())
+
+    def run(responses):
+        calls, waits = [], []
+        real_patch, real_time = mod.requests.patch, mod.time
+        mod.requests.patch = lambda *a, **k: (calls.append(1), responses.pop(0))[1]
+        mod.time = type("T", (), {"sleep": staticmethod(waits.append)})
+        try:
+            _PatchTask()._patch_sobject("ExpressionSetVersion", "9QMx", {"IsActive": True})
+            error = None
+        except Exception as exc:  # noqa: BLE001 -- the test inspects what was raised
+            error = exc
+        finally:
+            mod.requests.patch, mod.time = real_patch, real_time
+        return error, len(calls), waits
+
+    lock = [{"errorCode": "UNABLE_TO_LOCK_ROW", "message": "unable to obtain exclusive access"}]
+    error, calls, waits = run([_Resp(400, lock), _Resp(204, None)])
+    check("CCI PATCH: a parsed UNABLE_TO_LOCK_ROW is retried and then succeeds",
+          error is None and calls == 2 and waits == [2])
+    other = [{"errorCode": "FIELD_INTEGRITY_EXCEPTION",
+              "message": "value mentions UNABLE_TO_LOCK_ROW"}]
+    error, calls, waits = run([_Resp(400, other), _Resp(204, None)])
+    check("CCI PATCH: a lock wrapped in another errorCode's message is retried too",
+          error is None and calls == 2 and waits == [2])
+    plain = [{"errorCode": "FIELD_INTEGRITY_EXCEPTION", "message": "bad value"}]
+    error, calls, waits = run([_Resp(400, plain)])
+    check("CCI PATCH: an error with no lock anywhere is not retried",
+          error is not None and calls == 1 and waits == [])
+
+
+def test_import_replace_refuses_a_version_rebind():
+    # Todo pack 172: on a multi-version set the CCI task imports only a one-version
+    # payload for the targeted version whose label no other version shares — the
+    # one shape that succeeded live on 264 (2026-11-24) — and refuses the rest
+    # before any write.
+    import json as _json
+    import logging
+    import tempfile as _tempfile
+    from tasks.rlm_expression_set_connect import ImportExpressionSet
+
+    def run(versions, payload_version, target=None):
+        target = target or sorted(
+            versions, key=lambda v: (not v["IsActive"], -v["VersionNumber"]))[0]
+        payload_versions = (payload_version if isinstance(payload_version, list)
+                            else [{"apiName": payload_version}])
+        writes = []
+        task = object.__new__(ImportExpressionSet)
+        task.logger = logging.getLogger("test_import_refusal")
+        task.org_config = type("Org", (), {"username": "user@org.test",
+                                           "access_token": "NOT-THIS"})()
+        task._preflight_validate_definition = lambda payload: None
+        task._soql_query = lambda q: [{"Id": "9QAx"}]
+        task._get_expression_set_id = lambda name: "9QLx"
+        task._resolve_version_by_es_id = lambda es_id: target
+        task._ensure_resource_initialization_type = lambda *a: writes.append("rit")
+        task._list_versions = lambda es_id: [dict(v) for v in versions]
+        task._run_connect_mutation = lambda **kw: writes.append("mutation")
+        with _tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            _json.dump({"apiName": "RLM_DefaultPricingProcedure",
+                        "versions": payload_versions}, fh)
+        task.options = {"input_file": fh.name}
+        try:
+            task._run_task()
+            error = None
+        except Exception as exc:  # noqa: BLE001 -- the test inspects what was raised
+            error = exc
+        finally:
+            os.unlink(fh.name)
+        return error, writes
+
+    ramp = [dict(v, Name="RLM Revenue Management Default Pricing Procedure")
+            for v in RAMP264_VERSIONS]
+    error, writes = run(ramp, "RLM_DefaultPricingProcedure_V1", target=ramp[3])
+    check("ramp264: a _V1 payload against the executing v40 is refused as a rebind",
+          error is not None and "rebinding" in str(error))
+    check("ramp264: the refusal points to set_step_formula.py",
+          "set_step_formula.py" in str(error))
+    check("ramp264: nothing is written before the refusal", writes == [])
+
+    single = [{"Id": "9QM1", "ApiName": "RLM_DefaultPricingProcedure_V1", "Name": "P",
+               "IsActive": True, "VersionNumber": 1, "Rank": None}]
+    error, writes = run(single, "RLM_DefaultPricingProcedure_V1")
+    check("CCI import: a null-Rank refusal names the org's username, the set and "
+          "activate_after_import, before any write",
+          error is not None and writes == []
+          and "--target-org user@org.test --expression-set RLM_DefaultPricingProcedure "
+          "--version RLM_DefaultPricingProcedure_V1" in str(error)
+          and "activate_after_import false" in str(error)
+          and "NOT-THIS" not in str(error))
+
+    draft = [{"Id": "9QMa", "ApiName": "X_V1", "Name": "X", "IsActive": True,
+              "VersionNumber": 1},
+             {"Id": "9QMd", "ApiName": "X_V2", "Name": "X draft", "IsActive": False,
+              "VersionNumber": 2}]
+    error, writes = run(draft, "X_V1")
+    check("active+draft, distinct labels: importing the active version runs",
+          error is None and writes == ["rit", "mutation"])
+    error, writes = run(draft, "X_V2")
+    check("active+draft: a payload for the draft is refused (it would rebind onto X_V1)",
+          error is not None and "payload's version is X_V2" in str(error) and writes == [])
+    error, writes = run(draft, [{"apiName": "X_V1", "name": "X"},
+                                {"apiName": "X_V2", "name": "X draft"}])
+    check("a two-version payload is refused (measured to fail on 264)",
+          error is not None and "carries 2 versions" in str(error) and writes == [])
+    shared = [dict(draft[0]), dict(draft[1], Name="X")]
+    error, writes = run(shared, [{"apiName": "X_V1", "name": "X"}])
+    check("a one-version payload is refused when another version shares its label",
+          error is not None and "share the label" in str(error) and writes == [])
+
+
+def test_resolve_label_version():
+    esv = {"Id": "9QMa", "ApiName": "V1", "IsActive": True, "VersionNumber": 1}
+    draft = {"Id": "9QMd", "ApiName": "V2", "IsActive": False, "VersionNumber": 2}
+    task = _LabelTask({})
+    versions = [esv, draft]
+    check("no version_api_name keeps the activation version",
+          task._resolve_label_version(esv, None, versions) is esv)
+    check("version_api_name matching esv keeps it",
+          task._resolve_label_version(esv, "V1", versions) is esv)
+    check("a draft version_api_name resolves the draft row",
+          task._resolve_label_version(esv, "V2", versions) is draft)
+    check("an unknown version_api_name returns None (overlay labels dropped)",
+          task._resolve_label_version(esv, "V9", versions) is None)
+
+
+def test_connect_mutation_skips_restore_without_patch():
+    task = _LabelTask({"A": "A Label"})
+    task.run(lambda: None)
+    check("no Tooling PATCH when nothing was PATCHed",
+          not any(e[0] == "tooling_patch" for e in task.events))
+
+
+def test_connect_mutation_label_restore_opt_out():
+    task = _LabelTask({"A": "A Label"}, options={"preserve_labels": "false"})
+    task.run(lambda: task.connect_patch())
+    check("preserve_labels=false leaves labels clobbered", task.label("A") == "A")
+
+
+def test_connect_mutation_dry_run_does_not_relabel():
+    task = _LabelTask({"A": "A Label"})
+    task.run(lambda: None, dry_run=True)
+    check("dry-run makes no Tooling PATCH",
+          not any(e[0] == "tooling_patch" for e in task.events))
+    from unittest.mock import Mock
+    disabled = _LabelTask({"A": "A Label"}, options={"preserve_labels": "false"})
+    disabled.logger = Mock()
+    disabled.run(lambda: None, dry_run=True)
+    check("dry-run with preservation disabled omits restoration claim",
+          not any("restore step labels" in str(call).lower()
+                  for call in disabled.logger.info.call_args_list))
+
+
+def test_label_restore_failure_is_nonfatal_and_reactivates():
+    task = _LabelTask({"A": "A Label"}, tooling_patch_fails=True)
+    try:
+        task.run(lambda: task.connect_patch())
+        raised = False
+    except Exception:
+        raised = True
+    check("label-restore failure does not fail the mutation", not raised)
+    check("label-restore failure still reactivates the version", task.active is True)
+
+
+def test_label_restore_lifecycle_failures_propagate():
+    class FailingLifecycleTask(_LabelTask):
+        def __init__(self, phase, label_fails):
+            super().__init__({"A": "A Label"}, tooling_patch_fails=label_fails)
+            self.phase = phase
+            self.cycles = 0
+            self.plan_active = True
+
+        def _set_version_active(self, version_id, active, dry_run, *, force=False):
+            if not active:
+                self.cycles += 1
+            if self.cycles == 1 and self.phase == ("activate" if active else "deactivate"):
+                raise RuntimeError(self.phase + " failed")
+            super()._set_version_active(version_id, active, dry_run, force=force)
+
+        def _wait_for_version_state(self, version_id, active):
+            if self.cycles == 1 and active and self.phase == "wait":
+                raise RuntimeError("wait failed")
+
+        def _cascade_deactivate_procedure_plans(self, es_def_id, dry_run, *, rollback=True):
+            self.plan_active = False
+            return ["plan"]
+
+        def _cascade_reactivate_procedure_plans(self, version_ids, dry_run):
+            if self.cycles == 1 and self.phase == "cascade":
+                raise RuntimeError("cascade failed")
+            self.plan_active = True
+
+    for phase in ("deactivate", "activate", "wait", "cascade"):
+        for label_fails in (False, True):
+            task = FailingLifecycleTask(phase, label_fails)
+            try:
+                task.run(lambda: task.connect_patch(), cascade=True)
+            except RuntimeError as exc:
+                propagated = str(exc) == phase + " failed"
+            else:
+                propagated = False
+            check(f"mutation cycle {phase} failure propagates (label_fails={label_fails})",
+                  propagated)
+            if phase == "activate":
+                check("failed reactivation leaves version inactive and reports failure",
+                      not task.active and propagated)
+            if phase == "cascade":
+                check("failed plan restoration leaves plan inactive and reports failure",
+                      not task.plan_active and propagated)
+
+
+def test_label_restore_keeps_version_inactive_when_requested():
+    task = _LabelTask({"A": "A Label"})
+    task.run(lambda: task.connect_patch(), activate_after=False)
+    check("labels restored with activate_after=false",
+          task.label("A") == "A Label" and task.active is False)
+
+
+def test_failed_mutation_skips_label_restore():
+    task = _LabelTask({"A": "A Label"})
+
+    def mutate():
+        task.connect_patch()
+        raise RuntimeError("verify failed")
+
+    try:
+        task.run(mutate)
+    except RuntimeError:
+        pass
+    check("failed mutation is not relabelled or reactivated",
+          not any(e[0] == "tooling_patch" for e in task.events) and task.active is False)
+
+
+def test_overlay_labels_validation_parity():
+    from scripts.expression_sets._schema import validate_overlay as toolkit_validate
+    for labels, valid in (
+        (None, True), ({}, True), ({"StepA": "Readable label"}, True),
+        (["StepA"], False), ({"StepA": 123}, False),
+    ):
+        for validate in (validate_overlay, toolkit_validate):
+            result = validate({"addSteps": [], "labels": labels})
+            check(f"{validate.__module__}: labels {labels!r} accepted={valid}",
+                  result.passed == valid)
+
+
+def test_overlay_step_label_validation_parity():
+    from scripts.expression_sets._schema import validate_overlay as toolkit_validate
+    for operation in ("addSteps", "updateSteps"):
+        for label, valid in (("Readable label", True), (123, False), (None, False)):
+            for validate in (validate_overlay, toolkit_validate):
+                result = validate({operation: [{"name": "StepA", "label": label}]})
+                flagged = any(
+                    i.location == f"{operation}[0].label" for i in result.errors
+                )
+                check(f"{validate.__module__}: {operation} label {label!r} accepted={valid}",
+                      flagged != valid)
+        for scalar in (5, "StepA"):
+            for validate in (validate_overlay, toolkit_validate):
+                try:
+                    result = validate({operation: scalar})
+                    ok = not result.passed
+                except Exception as exc:  # noqa: BLE001 — the regression is a crash
+                    ok = False
+                    print(f"    raised {exc!r}")
+                check(f"{validate.__module__}: non-list {operation}={scalar!r} is reported, not a crash", ok)
+
+
+def test_overlay_labels_merge_top_level_and_per_step():
+    labels = Connect._overlay_labels({
+        "labels": {"A": "Top A", "B": "Top B"},
+        "addSteps": [{"name": "B", "label": "Step B"}, {"name": "C"}],
+        "updateSteps": [{"name": "A", "label": "Updated A"}],
+    })
+    check("overlay labels: per-step wins over top-level",
+          labels == {"A": "Updated A", "B": "Step B"})
+
+
+def test_update_step_overlay_metadata_and_change_counts():
+    from scripts.expression_sets._overlay import overlay_labels, update_steps
+    from scripts.expression_sets._schema import validate_overlay as toolkit_validate
+    task = _OverlayApplier()
+    update = {"name": "A", "label": "Readable A", "formula": "2"}
+    for apply in (task._update_steps, lambda steps, changes: update_steps(steps, changes)):
+        result = apply([{"name": "A", "formula": "1"}], [update])
+        check("updateSteps strips Tooling-only label from Connect content",
+              result == [{"name": "A", "formula": "2"}])
+    check("both overlay paths collect updated step labels",
+          task._overlay_labels({"updateSteps": [update]}) == {"A": "Readable A"}
+          and overlay_labels({"updateSteps": [update]}) == {"A": "Readable A"})
+    for validate in (validate_overlay, toolkit_validate):
+        result = validate({"updateSteps": [{"name": "A", "placement": {"afterStep": "B"}}]})
+        check("updateSteps placement is rejected before deactivation",
+              not result.passed and any("reorderSteps" in issue.message for issue in result.errors))
+    before = {"steps": [{"name": "A", "formula": "1"}], "variables": []}
+    after = {"steps": [{"name": "A", "formula": "2"}, {"name": "B"}],
+             "variables": [{"name": "V"}]}
+    check("summary counts actual graph changes",
+          task._overlay_change_summary(before, after)
+          == "steps +1/-0/changed 1; variables +1/-0/changed 0")
+
+
+def test_empty_value_comparison_is_description_only():
+    from tasks.expression_set_schema import step_content_differences as task_differences
+    from scripts.expression_sets._schema import step_content_differences as toolkit_differences
+    for compare in (task_differences, toolkit_differences):
+        check("empty description may read back as null",
+              not compare({"description": ""}, {"description": None}))
+        check("empty formula cannot verify against absent field",
+              compare({"formula": ""}, {}) == ["step.formula"])
+        check("empty parameter value cannot verify against null",
+              compare({"value": ""}, {"value": None}) == ["step.value"])
+
+
+def test_connect_patch_keeps_version_inactive_until_labels_restored():
+    payload = {"versions": [{"id": "target", "enabled": True}]}
+    result = Connect._keep_patched_version_inactive(payload, "target")
+    check("Connect PATCH cannot reactivate before Tooling label restore",
+          result["versions"][0]["enabled"] is False)
+    try:
+        Connect._keep_patched_version_inactive(payload, "missing")
+    except Exception:
+        missing_rejected = True
+    else:
+        missing_rejected = False
+    check("wrong version ID fails before PATCH", missing_rejected)
+
+
+def test_overlay_step_label_not_sent_to_connect():
+    check("label is an overlay-only step key",
+          "label" in ApplyExpressionSetOverlay._OVERLAY_ONLY_STEP_KEYS)
+
+
+def test_every_connect_patch_goes_through_label_preservation():
+    """Guard: a Connect full-graph PATCH resets every step label, so each one
+    must run inside a mutate body handed to _run_connect_mutation(es_id=...)."""
+    import ast
+
+    path = os.path.join(REPO_ROOT, "tasks", "rlm_expression_set_connect.py")
+    tree = ast.parse(open(path, encoding="utf-8").read())
+    bad = []
+
+    def calls(fn):
+        # Direct calls only: nested defs are visited as their own ``fn``.
+        stack = list(fn.body)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            if isinstance(node, ast.Call):
+                yield node
+            stack.extend(ast.iter_child_nodes(node))
+
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        for node in calls(fn):
+            if not isinstance(node.func, ast.Attribute):
+                continue
+            attr = node.func.attr
+            if attr == "_patch_expression_set_via_connect" and fn.name != "mutate":
+                bad.append(f"{fn.name}: PATCH outside a mutate body")
+    check("every Connect PATCH is label-preserving " + (str(bad) if bad else ""), not bad)
+
+
+
+def test_build_schema_logging_keeps_actionable_warnings():
+    from unittest.mock import Mock
+    from scripts.expression_sets._schema import validate_definition as standalone
+
+    definition = json.loads(json.dumps(MINIMAL_PRICING_DEF))
+    definition["id"] = "server-id"
+    version = definition["versions"][0]
+    version["id"] = "version-id"
+    version["steps"][1]["formula"] = "&quot;example&quot;"
+    result = validate_definition(definition)
+    check("transport warning codes agree in both validators",
+          [i.code for i in result.warnings] == [i.code for i in standalone(definition).warnings]
+          and {i.code for i in result.warnings} ==
+          {"html_entities", "output_only_fields", "version_id"})
+
+    task = _OverlayApplier()
+    task.logger = Mock()
+    task._preflight_validate_definition(definition, log_summary=False)
+    task._preflight_validate_definition(definition)
+    check("simulation and apply emit one transport summary and no warnings",
+          task.logger.info.call_count == 1 and not task.logger.warning.called)
+    check("handled transport warnings emit no per-field noise",
+          not task.logger.debug.called)
+
+    task.logger.reset_mock()
+    task.options["normalize_html_entities"] = "false"
+    task._preflight_validate_definition(definition)
+    check("disabled normalization keeps HTML warning visible",
+          task.logger.warning.call_count == 1 and
+          "HTML entities" in task.logger.warning.call_args.args[-1])
+
+    task.logger.reset_mock()
+    task.options.clear()
+    result.warn("future", "An actionable warning")
+    task._raise_on_validation_errors(result, "definition")
+    check("uncategorized warnings remain visible",
+          task.logger.warning.call_count == 1 and
+          task.logger.warning.call_args.args[-1] == "An actionable warning")
+    result.error("steps", "A malformed graph")
+    try:
+        task._raise_on_validation_errors(result, "definition")
+    except Exception as exc:
+        raised = "A malformed graph" in str(exc)
+    else:
+        raised = False
+    check("summarized transport warnings never suppress validation errors", raised)
+
+
+def test_overlay_transform_details_are_debug_only():
+    from unittest.mock import Mock
+
+    task = _OverlayApplier()
+    task.logger = Mock()
+    overlay = {"addSteps": [{"name": "NewStep", "stepType": "ListGroup"}],
+               "addVariables": [{"name": "NewVariable"}]}
+    output = task._apply_overlay(MINIMAL_PRICING_DEF, overlay)
+    check("overlay transformation retains step and variable additions",
+          output["versions"][0]["steps"][-1]["name"] == "NewStep" and
+          output["versions"][0]["variables"][-1]["name"] == "NewVariable")
+    check("per-item transformation logs are DEBUG, not INFO",
+          task.logger.debug.call_count == 2 and not task.logger.info.called)
+
+
+def test_bool_options_read_through_option_flag_todo_488():
+    """todo 488: `str(v).lower() in ("true", "1", "yes")` read " true " and "on" as false and a list
+    as false; preserve_labels and normalize_html_entities were read only mid-run."""
+    import logging
+    import tasks.rlm_expression_set_connect as mod
+
+    parse = mod._parse_bool_option
+    check("bool option: padded ' true ' and 'on' are True", parse(" true ", False, "dry_run") is True
+          and parse("on", False, "dry_run") is True)
+    check("bool option: None, blank and whitespace are the default",
+          [parse(v, True, "verify") for v in (None, "", "  ")] == [True] * 3
+          and [parse(v, False, "dry_run") for v in (None, "", "  ")] == [False] * 3)
+    check("bool option: int 0 and 'off' are False", parse(0, True, "verify") is False
+          and parse(" off ", True, "verify") is False)
+    for value, needle in ((["true"], "dry_run must be a single value"), ("maybe", "dry_run must be true or false")):
+        try:
+            parse(value, False, "dry_run")
+            check(f"bool option {value!r} is refused, naming the option", False)
+        except mod.TaskOptionsError as exc:
+            check(f"bool option {value!r} is refused, naming the option", needle in str(exc))
+
+    def delete_run(options):
+        calls = []
+        task = object.__new__(mod.DeleteExpressionSet)
+        task.logger = logging.getLogger("test_delete_bool_options")
+        task.options = {"expression_set_api_name": "C", **options}
+
+        def stop(name):
+            calls.append(name)
+            raise RuntimeError("stop: lookup reached")
+        task._get_expression_set_id = stop
+        try:
+            task._run_task()
+            return "no error", calls
+        except RuntimeError:
+            return "reached", calls
+        except mod.TaskOptionsError as exc:
+            return str(exc), calls
+
+    for value in (" true ", "on", "Y", True):
+        check(f"delete: confirm {value!r} is a confirmation and reaches the lookup",
+              delete_run({"confirm": value}) == ("reached", ["C"]))
+    for value in ("", "  ", None, "false"):
+        err, calls = delete_run({"confirm": value})
+        check(f"delete: confirm {value!r} refuses to delete, before any lookup",
+              "Refusing to delete without confirmation" in err and calls == [])
+    for options, needle in (({"confirm": ["true"]}, "confirm must be a single value"),
+                            ({"dry_run": "maybe", "confirm": "true"}, "dry_run must be true or false")):
+        err, calls = delete_run(options)
+        check(f"delete: {options!r} refused by name before any lookup", needle in err and calls == [])
+
+    def apply_run(options):
+        calls = []
+        task = object.__new__(mod.ApplyExpressionSetOverlay)
+        task.logger = logging.getLogger("test_apply_bool_options")
+        task.options = {"overlay_file": "unused", **options}
+        task._load_overlay = lambda: calls.append("load") or {"expressionSetApiName": "C"}
+        task._preflight_validate_overlay = lambda overlay: None
+
+        def stop(name):
+            calls.append("lookup")
+            raise RuntimeError("stop: lookup reached")
+        task._get_expression_set_id = stop
+        try:
+            task._run_task()
+            return "no error", calls
+        except RuntimeError:
+            return "reached", calls
+        except mod.TaskOptionsError as exc:
+            return str(exc), calls
+
+    check("apply: padded and blank boolean options reach the lookup",
+          apply_run({"dry_run": " true ", "preserve_labels": "  ", "normalize_html_entities": "",
+                     "cascade_deactivate_procedure_plan": "off"}) == ("reached", ["load", "lookup"]))
+    for name in ("preserve_labels", "normalize_html_entities", "skip_validation", "verify",
+                 "activate_after_apply", "cascade_deactivate_procedure_plan", "dry_run"):
+        for value, needle in ((["false"], "must be a single value"), ("maybe", "must be true or false")):
+            err, calls = apply_run({name: value})
+            check(f"apply: {name} {value!r} refused by name before the overlay or any lookup",
+                  f"{name} {needle}" in err and calls == [])
+
+    def import_run(options):
+        """ImportExpressionSet._run_task over a minimal payload; the first _soql_query stops it."""
+        import json as _json
+        import tempfile as _tempfile
+        calls = []
+        with _tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "es.json")
+            with open(path, "w") as fh:
+                _json.dump({"apiName": "C", "versions": []}, fh)
+            task = object.__new__(mod.ImportExpressionSet)
+            task.logger = logging.getLogger("test_import_bool_options")
+            task.options = {"input_file": path, **options}
+            task._preflight_validate_definition = lambda payload: calls.append("preflight")
+
+            def stop(soql):
+                calls.append("query")
+                raise RuntimeError("stop: first query")
+            task._soql_query = stop
+            task._patch_expression_set_via_connect = lambda *a, **k: calls.append("patch")
+            try:
+                task._run_task()
+                return "no error", calls
+            except RuntimeError:
+                return "reached", calls
+            except mod.TaskOptionsError as exc:
+                return str(exc), calls
+
+    check("import: padded and blank options reach the first query",
+          import_run({"preserve_labels": " on ", "normalize_html_entities": "  ", "max_wait_seconds": "",
+                      "poll_interval_seconds": " 2 "}) == ("reached", ["preflight", "query"]))
+    for name in ("preserve_labels", "normalize_html_entities", "activate_after_import", "dry_run"):
+        for value, needle in ((["false"], "must be a single value"), ("maybe", "must be true or false")):
+            err, calls = import_run({name: value})
+            check(f"import: {name} {value!r} refused by name before the file, any query or PATCH",
+                  f"{name} {needle}" in err and calls == [])
+
+    # todo 488: max_wait_seconds / poll_interval_seconds were first read in _wait_for_version_state,
+    # after the deactivation PATCH, and blank was refused there.
+    runners = (("apply", apply_run, ["load", "lookup"]), ("import", import_run, ["preflight", "query"]),
+               ("delete", lambda o: delete_run({"confirm": "true", **o}), ["C"]))
+    for label, run, reached in runners:
+        for name in ("max_wait_seconds", "poll_interval_seconds"):
+            for value, needle in (("abc", "must be a positive integer"), (0, "must be a positive integer"),
+                                  (["5"], "must be a single value")):
+                err, calls = run({name: value})
+                check(f"{label}: {name} {value!r} refused by name before any request",
+                      f"{name} {needle}" in err and calls == [])
+            for value in ("", "  ", None, " 7 "):
+                err, calls = run({name: value})
+                check(f"{label}: {name} {value!r} is accepted (blank is the default) and reaches the first request",
+                      err == "reached" and calls == reached)
+
+    waits = object.__new__(mod.ApplyExpressionSetOverlay)
+    waits.options = {"max_wait_seconds": "", "poll_interval_seconds": "  "}
+    check("_wait_options: blank is the documented default (45, 3)", waits._wait_options() == (45, 3))
+    waits.options = {"max_wait_seconds": " 10 ", "poll_interval_seconds": 1}
+    check("_wait_options: padded text and an int are read", waits._wait_options() == (10, 1))
+    seen = {}
+
+    class _Lifecycle:
+        def poll_version_state(self, version_id, active, max_wait, poll, sleep):
+            seen.update(max_wait=max_wait, poll=poll)
+    waits.options = {"max_wait_seconds": "  ", "poll_interval_seconds": " 2 "}
+    waits._lifecycle = lambda dry_run: _Lifecycle()
+    waits._wait_for_version_state("9QM1", True)
+    check("_wait_for_version_state polls with the parsed values (blank wait is 45)", seen == {"max_wait": 45, "poll": 2})
+    seen.clear()
+    waits.options = {"max_wait_seconds": " 10 ", "poll_interval_seconds": "2"}
+    waits._wait_for_version_state("9QM1", False)
+    check("_wait_for_version_state polls with a non-default wait (10, 2), not a hardcoded 45",
+          seen == {"max_wait": 10, "poll": 2})
+
+
 def main():
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
-    print(f"Running {len(tests)} validator test groups...\n")
-    for t in tests:
-        t()
-    print()
-    passed = sum(1 for _, ok in RESULTS if ok)
-    total = len(RESULTS)
-    print(f"{passed}/{total} checks passed.")
-    return 0 if passed == total else 1
+    return harness.run_groups(globals())
 
 
 if __name__ == "__main__":

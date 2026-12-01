@@ -4,7 +4,7 @@ on:
   pull_request:
     # Spelled out because the default set is `opened`, `synchronize`, `reopened` — and `edited`,
     # which fires when a pull request's *base branch* changes, is not in it. Retarget a green PR
-    # from 264 to main and no event fires: the check run stays green on that head SHA, and the
+    # to a different base and no event fires: the check run stays green on that head SHA, and the
     # merge base, the selection and both branch-scope verdicts are now all computed against a
     # base the gate never diffed. `ready_for_review` is belt-and-braces — a draft already fires
     # `opened`/`synchronize`, so a check run exists on the SHA before it is undrafted.
@@ -25,7 +25,8 @@ on:
 
 permissions:
   contents: read
-  # check_branch_scope.py calls `gh pr view` and `gh pr list`. `contents: read` alone leaves
+  # check_branch_scope.py calls `gh pr view` and `gh pr list`, and check_commit_signatures.py
+  # reads the PR and its commits (`gh api …/pulls/<n>/commits`). `contents: read` alone leaves
   # every other scope at none, which happens to work while this repo is public and would stop
   # working the moment it is private or mirrored internally. That is necessary but not sufficient
   # for a private repo: git fetches are separate from GH_TOKEN and are not authenticated by it, so
@@ -43,7 +44,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           # Merge-base selection needs real history: past a shallow boundary `git diff base...HEAD`
           # fails outright, and the gate turns a failed git into exit 2. (Not test_branch_scope.py,
@@ -52,7 +53,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           # At or above the highest min_python in the check matrix, not the language feature any
           # one script needs: a check below its floor reports MISSING-DEP, and a missing dependency
@@ -61,6 +62,18 @@ jobs:
           # would forbid testing on anything newer, but it does mean CI exercises only this one
           # version. A regression that only appears on the 3.11 floor is invisible here.
           python-version: "3.13"
+
+      # Always set up, though only the LWC Jest check uses it: a step skipped by `if:` reports
+      # success, and the install step below decides whether to `npm ci`. If that decision is ever
+      # wrong, the Jest check reports MISSING-DEP and fails; it cannot pass without Node.
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          # .nvmrc is the single source for the Node line (tests/test_node_line.py).
+          node-version-file: .nvmrc
+          # Off explicitly: setup-node turns npm caching on by itself once package.json gains a
+          # packageManager field, and a restored cache is state this job did not build.
+          package-manager-cache: false
 
       - name: Resolve the base ref
         id: base
@@ -97,19 +110,38 @@ jobs:
             SEL="--base ${BASE}"
           fi
           echo "SEL=${SEL}" >> "$GITHUB_ENV"
+          # Upgrade pip only when something will be installed, so a selection with nothing to
+          # install never touches the package index.
           reqs="$(python scripts/ai/pr_gate.py --requirements ${SEL})"
           if [ -n "${reqs}" ]; then
             python -m pip install --upgrade pip
-            # Unquoted on purpose so each printed line becomes its own requirement spec, with
-            # globbing off so a spec containing extras (`pkg[extra]`) cannot be eaten by
-            # pathname expansion. --requirements emits `setuptools>=75.4,<77` ahead of the
-            # CumulusCI pin itself (CumulusCI imports fs -> pkg_resources, absent from a 3.12+
-            # venv), so this workflow never restates a pin and cannot drift from PINS.
-            set -f
+          fi
+          # One `pip install` per stage, in order: CumulusCI 4.10.1 declares
+          # `robotframework-seleniumlibrary<6` and `selenium<4`, which the Robot suites'
+          # requirements contradict, so installing both in one call is unresolvable. This is the
+          # order prepare-rlm-org.yml and docker/Dockerfile build (CumulusCI first, Robot stack
+          # after), so the gate tests that environment. One block per stage, matching STAGE_COUNT in
+          # pr_gate.py (tests/test_pr_gate.py asserts it). Each stage's specs come from
+          # --requirements, so this workflow never restates a pin or a co-requirement.
+          # Unquoted on purpose so each printed line becomes its own requirement spec, with
+          # globbing off so a spec containing extras (`pkg[extra]`) cannot be eaten by
+          # pathname expansion.
+          set -f
+          reqs="$(python scripts/ai/pr_gate.py --requirements --stage 1 ${SEL})"
+          if [ -n "${reqs}" ]; then
             python -m pip install ${reqs}
-            set +f
-          else
-            echo "No extra dependencies needed."
+          fi
+          reqs="$(python scripts/ai/pr_gate.py --requirements --stage 2 ${SEL})"
+          if [ -n "${reqs}" ]; then
+            python -m pip install ${reqs}
+          fi
+          set +f
+          # Node packages, only when a selected check needs them. From the committed lockfile, and
+          # with install scripts off: nothing the Jest check uses needs one, and a dependency's
+          # postinstall is code this job would otherwise run unreviewed.
+          node="$(python scripts/ai/pr_gate.py --needs-node ${SEL})"
+          if [ "${node}" = "true" ]; then
+            npm ci --ignore-scripts --no-audit --no-fund
           fi
 
       - name: Run the gate
@@ -178,6 +210,37 @@ jobs:
             if [ "$code" -ne 2 ]; then exit "$code"; fi
             if [ "$attempt" -ge 3 ]; then
               echo "Branch scope could not run after ${attempt} attempts (last exit ${code})."
+              exit 2
+            fi
+            echo "Tool error (exit ${code}); retrying attempt $((attempt + 1)) of 3."
+            sleep $((attempt * 15))
+            attempt=$((attempt + 1))
+          done
+
+      # Every commit in a pull request must be Verified by GitHub (todo 264). Work branches stay
+      # open to unsigned pushes; the "Approvals" ruleset's signature rule covers only main,
+      # preview/* and release/*, and this step is what flags an unsigned commit on a PR branch.
+      # Its own step for the same reason as Branch scope: it
+      # needs the PR number and the GitHub API. Reading PR commits needs only the
+      # `pull-requests: read` the workflow already grants, and the checker reads the repository
+      # from GITHUB_REPOSITORY. No fork branch: the API serves a fork PR's commits like any other.
+      # Same exit contract and retry loop as Branch scope: only a 2 (tool error) is retried.
+      - name: Commit signatures
+        if: github.event_name == 'pull_request'
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          attempt=1
+          while :; do
+            set +e
+            python scripts/ai/check_commit_signatures.py --pr "${PR}"
+            code=$?
+            set -e
+            if [ "$code" -ne 2 ]; then exit "$code"; fi
+            if [ "$attempt" -ge 3 ]; then
+              echo "Commit signatures could not be checked after ${attempt} attempts (last exit ${code})."
               exit 2
             fi
             echo "Tool error (exit ${code}); retrying attempt $((attempt + 1)) of 3."

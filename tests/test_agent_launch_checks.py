@@ -2,16 +2,30 @@
 
 Run with Python 3.10+; no org, network, PyYAML, or agent client required.
 """
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts" / "ai"))
 import analyze_agent_tooling as analyzer
 import pr_gate
+
+# Run as if outside any git hook. A hook exports GIT_DIR and friends, which would aim every fixture
+# and every script under test at this repository instead of a throwaway one; one fixture once wrote
+# its identity into the developer's .git/config that way (todo 237).
+# GIT_CONFIG* would inject config into every fixture, past GIT_CONFIG_GLOBAL/SYSTEM; the ceiling
+# and discovery variables only narrow where git looks, so they stay.
+for _var in [v for v in os.environ
+             if v in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                      "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+                      "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT")
+             or v.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+    os.environ.pop(_var)
 
 
 class LaunchChecks(unittest.TestCase):
@@ -35,7 +49,10 @@ class LaunchChecks(unittest.TestCase):
             refs.append(f"`{Path(name).name}`")
         self.skill.write_text(self.metadata + "\n".join(refs))
         self.write(".cursor/rules/example.mdc", "# Rule\n")
-        self.write(".cursor/skills/README.md", "## File-Specific Rules\n\n| Rule | Triggers On | Equivalent Skill |\n|---|---|---|\n| `example.mdc` | `*.py` | `cci-orchestration/SKILL.md` |\n")
+        self.write(".cursor/skills/README.md", "## Skill Router\n\n| I need to... | Skill | Entry Point |\n|---|---|---|\n| Run tasks | CCI | [cci-orchestration/SKILL.md](cci-orchestration/SKILL.md) |\n\n## File-Specific Rules\n\n| Rule | Triggers On | Equivalent Skill |\n|---|---|---|\n| `example.mdc` | `*.py` | `cci-orchestration/SKILL.md` |\n")
+        self.write("AGENTS.md", "# Guide\n\n## AI Agent Skill Index\n\n- **Builds:** `cci-orchestration`\n\n"
+                   "### Script Reference\n\n| Scripts | Owning skill |\n|---|---|\n| `scripts/ai/*` | `cci-orchestration` |\n\n"
+                   "## Next\n")
         for folder in (".agents/skills", ".claude/skills"):
             (self.root / folder).mkdir(parents=True)
             (self.root / folder / "cci-orchestration").symlink_to("../../.cursor/skills/cci-orchestration", target_is_directory=True)
@@ -60,7 +77,8 @@ class LaunchChecks(unittest.TestCase):
     def test_clean_baseline_without_site_packages(self):
         result = self.cli()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for label in ("skill discovery metadata", "native skill links", "root instruction budget", "skill navigation links"):
+        for label in ("skill discovery metadata", "native skill links", "skill index parity", "script reference parity",
+                      "root instruction budget", "skill navigation links"):
             self.assertIn("[PASS] " + label, result.stdout)
 
     def test_missing_and_invalid_metadata(self):
@@ -180,6 +198,117 @@ class LaunchChecks(unittest.TestCase):
         self.git("rm", "--cached", ".agents/skills/cci-orchestration")
         self.assertFalse(analyzer.check_native_skill_links(self.root).ok)
 
+    def test_index_parity_passes_with_name_or_path_and_fails_per_list(self):
+        agents = self.root / "AGENTS.md"
+        router = self.root / ".cursor/skills/README.md"
+        self.assertTrue(analyzer.check_skill_index_parity(self.root).ok)
+        self.write(".cursor/skills/cci-orchestration/custom-task-authoring.md", "# Tasks\n")
+        agents.write_text("## AI Agent Skill Index\n\n- `cci-orchestration/custom-task-authoring.md`, `AGENTS.md`\n")
+        self.assertTrue(analyzer.check_skill_index_parity(self.root).ok)
+        # A list item may wrap onto indented lines; they belong to the item.
+        agents.write_text("## AI Agent Skill Index\n\n- **Builds:** `AGENTS.md`,\n  `cci-orchestration`\n")
+        self.assertTrue(analyzer.check_skill_index_parity(self.root).ok)
+        # A renamed or deleted skill, a missing sub-file, or a missing repo path is stale.
+        for stale in ("deleted-skill", "cci-orchestration/gone.md", "nowhere/README.md"):
+            agents.write_text(f"## AI Agent Skill Index\n\n- `cci-orchestration`, `{stale}`\n")
+            result = analyzer.check_skill_index_parity(self.root)
+            self.assertFalse(result.ok, stale)
+            self.assertIn(f"unknown skills or missing paths ['{stale}']", result.detail)
+        # A list item under a later heading of any level is outside the index.
+        for heading in ("## Next", "### Script Reference"):
+            agents.write_text(f"## AI Agent Skill Index\n\n- none\n\n{heading}\n\n- `cci-orchestration`\n")
+            self.assertIn("index is missing ['cci-orchestration']",
+                          analyzer.check_skill_index_parity(self.root).detail, heading)
+        # Only the heading line itself opens the section, not an inline mention of it.
+        agents.write_text("See `## AI Agent Skill Index` below.\n\n- `cci-orchestration`\n\n"
+                          "## AI Agent Skill Index\n\n- none\n")
+        self.assertIn("index is missing ['cci-orchestration']", analyzer.check_skill_index_parity(self.root).detail)
+        # Listed only outside the index section, or not at all: not discoverable from the index.
+        agents.write_text("# Guide\n\n`cci-orchestration`\n\n## AI Agent Skill Index\n\n- none\n\n## Next\n\n`cci-orchestration`\n")
+        result = analyzer.check_skill_index_parity(self.root)
+        self.assertFalse(result.ok)
+        self.assertIn("index is missing ['cci-orchestration']", result.detail)
+        # Prose and a following subsection (an owner column, say) are not the list.
+        agents.write_text("## AI Agent Skill Index\n\nSee `cci-orchestration`.\n\n- **Builds:** none\n\n"
+                          "### Script Reference\n\n| Scripts | Owner |\n|---|---|\n| `tasks/x.py` | `cci-orchestration` |\n")
+        self.assertIn("index is missing ['cci-orchestration']", analyzer.check_skill_index_parity(self.root).detail)
+        # A name inside a fenced block is an example, not a listing.
+        agents.write_text("## AI Agent Skill Index\n\n```\n- `cci-orchestration`\n```\n")
+        self.assertFalse(analyzer.check_skill_index_parity(self.root).ok)
+        agents.write_text("# Guide\n")
+        self.assertIn("no '## AI Agent Skill Index' section", analyzer.check_skill_index_parity(self.root).detail)
+        agents.write_text("## AI Agent Skill Index\n\n- `cci-orchestration`\n")
+        # A link outside the router section, or in a fence, is not a router row.
+        for text in ("## Skill Router\n\n| Run | CCI | `cci-orchestration/SKILL.md` |\n",
+                     "## Start here\n\n[CCI](cci-orchestration/SKILL.md)\n\n## Skill Router\n\n| none |\n",
+                     "## Skill Router\n\n| none |\n\n## File-Specific Rules\n\n[CCI](cci-orchestration/SKILL.md)\n",
+                     "## Skill Router\n\n```\n[CCI](cci-orchestration/SKILL.md)\n```\n",
+                     "[CCI](cci-orchestration/SKILL.md)\n"):
+            router.write_text(text)
+            result = analyzer.check_skill_index_parity(self.root)
+            self.assertFalse(result.ok, text)
+            self.assertIn("router is missing ['cci-orchestration']", result.detail)
+
+    def test_index_parity_empty_inventory_is_not_success(self):
+        empty = self.root / "empty"
+        (empty / ".cursor/skills").mkdir(parents=True)
+        (empty / "AGENTS.md").write_text("## AI Agent Skill Index\n")
+        (empty / ".cursor/skills/README.md").write_text("")
+        self.assertFalse(analyzer.check_skill_index_parity(empty).ok)
+
+    def test_script_reference_parity(self):
+        check = analyzer.check_script_reference_parity
+        agents = self.root / "AGENTS.md"
+        base = agents.read_text()
+        row = "| `scripts/ai/*` | `cci-orchestration` |\n"
+        self.assertTrue(check(self.root).ok, check(self.root).detail)
+        # A tracked scripts/<dir>/README.md with no row fails; untracked and nested READMEs don't count.
+        self.write("scripts/newtool/README.md", "# New\n")
+        self.write("scripts/newtool/sub/README.md", "# Nested\n")
+        self.git("add", "scripts/newtool")
+        self.write("scripts/scratch/README.md", "# Untracked\n")
+        result = check(self.root)
+        self.assertFalse(result.ok)
+        self.assertIn("missing ['scripts/newtool/']", result.detail)
+        self.assertNotIn("scratch", result.detail)
+        # A row naming the folder, a glob in it or a file in it covers the folder.
+        for cell in ("`scripts/newtool/*`", "`scripts/newtool/run.py`", "`scripts/newtool/`"):
+            agents.write_text(base.replace(row, row + f"| {cell} | `cci-orchestration` |\n"))
+            self.assertTrue(check(self.root).ok, cell)
+        # Prose in the section, or a row under a later heading, is not a row.
+        for text in (base.replace(row, row + "\nSee `scripts/newtool/*`.\n"),
+                     base.replace("## Next\n", "## Next\n\n| `scripts/newtool/*` | `cci-orchestration` |\n"),
+                     base.replace(row, row + "\n```\n| `scripts/newtool/*` | x |\n```\n")):
+            agents.write_text(text)
+            self.assertIn("missing ['scripts/newtool/']", check(self.root).detail, text)
+        # An exemption covers it, and an exemption for a listed folder is stale.
+        agents.write_text(base)
+        with mock.patch.dict(analyzer.SCRIPT_REFERENCE_EXEMPT, {"newtool": "internal fixture"}):
+            self.assertTrue(check(self.root).ok)
+            agents.write_text(base.replace(row, row + "| `scripts/newtool/*` | x |\n"))
+            self.assertIn("exempt but also listed: ['newtool']", check(self.root).detail)
+        # A row naming a path not tracked under scripts/ is stale, even if it exists locally; tracked
+        # files, with or without an extension, are fine.
+        self.write("scripts/validate.py", "")
+        self.write("scripts/run_all", "")
+        self.git("add", "scripts/validate.py", "scripts/run_all")
+        (self.root / "scripts/localonly").mkdir()
+        agents.write_text(base.replace(row, row + "| `scripts/newtool/*` | x |\n| `scripts/gone/*` | x |\n"
+                                       "| `scripts/localonly/` | x |\n| `scripts/validate.py` | x |\n"
+                                       "| `scripts/run_all` | x |\n"))
+        result = check(self.root)
+        self.assertFalse(result.ok)
+        self.assertIn("names untracked paths ['scripts/gone', 'scripts/localonly']", result.detail)
+        agents.write_text("# Guide\n")
+        self.assertIn("no '### Script Reference' section", check(self.root).detail)
+
+    def test_script_reference_parity_empty_inventory_is_not_success(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        subprocess.run(["git", "-C", str(empty), "init", "-q"], check=True)
+        (empty / "AGENTS.md").write_text("### Script Reference\n\n| Scripts | Owner |\n")
+        self.assertFalse(analyzer.check_script_reference_parity(empty).ok)
+
     def test_native_extra_and_root_adapter(self):
         p = self.root / ".claude/skills/unexpected"
         p.symlink_to("../../.cursor/skills/cci-orchestration")
@@ -191,7 +320,7 @@ class LaunchChecks(unittest.TestCase):
         self.assertFalse(analyzer.check_native_skill_links(self.root).ok)
 
     def test_local_link_variants_and_deleted_target(self):
-        self.write("docs/a b.md", "# Reference")
+        self.write("docs/a b.md", "# Reference\n\n## Heading")
         self.write("docs/one(two).md", "# Reference")
         self.write("README.md", '[inline](docs/a%20b.md#heading) [angle](<docs/a b.md> "title")\n'
                    '[balanced](docs/one(two).md)\n[ref]: docs/a%20b.md "title"\n')
@@ -201,6 +330,49 @@ class LaunchChecks(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("README.md", result.detail)
         self.assertIn("docs/a%20b.md", result.detail)
+
+    def test_miscased_fragment_does_not_resolve(self):
+        self.write("docs/a.md", "# Reference\n\n## Heading")
+        self.write("README.md", "[ok](docs/a.md#heading)\n")
+        self.assertTrue(analyzer.check_skill_navigation_links(self.root).ok)
+        self.write("README.md", "[bad](docs/a.md#Heading)\n")
+        result = analyzer.check_skill_navigation_links(self.root)
+        self.assertFalse(result.ok)
+        self.assertIn("(repo requires lowercase)", result.detail)
+
+    def test_removed_heading_fragment_says_no_anchor_exists(self):
+        self.write("docs/a.md", "# Reference\n\n## Heading")
+        self.write("README.md", "[gone](docs/a.md#removed-heading)\n")
+        result = analyzer.check_skill_navigation_links(self.root)
+        self.assertFalse(result.ok)
+        self.assertIn("no heading or anchor '#removed-heading' exists in docs/a.md", result.detail)
+        self.assertNotIn("repo requires lowercase", result.detail)
+
+    def test_unbalanced_backtick_in_list_item(self):
+        # Original defect: a label meant as inline code lost its closing backtick.
+        self.write("README.md", "1. `## One\n\n## Two`\n")
+        result = analyzer.check_skill_navigation_links(self.root)
+        self.assertFalse(result.ok)
+        self.assertIn("README.md:1", result.detail)
+        # No blank line: the span runs onto the next line of the same paragraph.
+        self.write("README.md", "1. `One\n   two\n2. `ok`\n")
+        result = analyzer.check_skill_navigation_links(self.root)
+        self.assertFalse(result.ok)
+        self.assertIn("README.md:1", result.detail)
+        # Balanced, escaped, multi-line closed spans and fenced text are not flagged;
+        # a heading after a blank line stays a live heading.
+        self.write("README.md", "1. `## Fine`\n\n## Heading\n- a \\` tick\n- `x\n  y`\n\n```\n- `open\n```\n")
+        self.assertTrue(analyzer.check_skill_navigation_links(self.root).ok)
+
+    def test_code_span_matching_follows_commonmark(self):
+        flagged = analyzer._unbalanced_list_code_spans
+        for balanced in ("- Use `\\` as the separator", "- Path `C:\\dir\\` here", "- a <!-- ` --> b",
+                         "- ``a ` b`` and `c`", "- escaped \\` tick", "- `x\n  y`"):
+            with self.subTest(balanced=balanced):
+                self.assertEqual(flagged(balanced), [])
+        for broken in ("- `open", "1. `## One\n\n## Two`", "- `a``", "- one\n  `two\n- ok"):
+            with self.subTest(broken=broken):
+                self.assertTrue(flagged(broken))
 
     def test_escaped_angle_destination_target_deletion(self):
         cases = ((r'docs/a b\>c.md', 'docs/a b>c.md'),
@@ -267,9 +439,24 @@ class LaunchChecks(unittest.TestCase):
             self.write("README.md", content)
             self.assertTrue(analyzer.check_skill_navigation_links(self.root).ok)
 
+    def test_fragments_resolve_against_headings_and_anchors(self):
+        self.write("docs/guide.md", "# Guide\n\n## Step 1 — Install `x` (beta)\n\n## Step\n\n## Step\n\n"
+                   "   #### Indented\n\n<a name=\"explicit\"></a>\n\n```\n## In a fence\n```\n")
+        good = ("step-1--install-x-beta", "step", "step-1", "indented", "explicit", "guide")
+        self.write("README.md", "# Home\n" + " ".join(f"[g](docs/guide.md#{a})" for a in good) + " [self](#home)\n")
+        self.assertTrue(analyzer.check_skill_navigation_links(self.root).ok)
+        for bad in ("in-a-fence", "missing", "step-2"):
+            self.write("README.md", f"[g](docs/guide.md#{bad})\n")
+            result = analyzer.check_skill_navigation_links(self.root)
+            self.assertFalse(result.ok, bad)
+            self.assertIn(bad, result.detail)
+        self.write("README.md", "[self](#nowhere)\n")
+        self.assertFalse(analyzer.check_skill_navigation_links(self.root).ok)
+
     def test_example_and_optional_links_do_not_fail(self):
-        self.write("README.md", '''[external](https://example.com/not-fetched) [anchor](#not-checked)
-[private](.agents/artifacts/not-present.md)
+        self.write("README.md", '''# Present
+[external](https://example.com/not-fetched) [anchor](#present)
+[private](.agents/artifacts/inbox/not-present.md)
 <!-- [comment](missing.md) -->
 `[code](missing.md)`
 ~~~md
@@ -399,6 +586,9 @@ class LaunchChecks(unittest.TestCase):
         p = self.root / "README.md"
         for path, content, label in [(self.skill, "# no metadata", "skill discovery metadata"),
                                      (p, "[bad](missing.md)", "skill navigation links"),
+                                     (self.root / "AGENTS.md", "## AI Agent Skill Index\n\n- none\n", "skill index parity"),
+                                     (self.root / "AGENTS.md", "## AI Agent Skill Index\n\n- `cci-orchestration`\n",
+                                      "script reference parity"),
                                      (self.root / "AGENTS.md", "x" * 25001, "root instruction budget")]:
             before = path.read_text()
             path.write_text(content)
@@ -414,8 +604,100 @@ class LaunchChecks(unittest.TestCase):
     def test_target_only_change_selects_gate(self):
         spec = next(c for c in pr_gate.CHECKS if c["name"] == "agent_tooling")
         self.assertFalse(pr_gate.selects(spec, []))
-        for path in ("postman/docs/reference.md", "images/example.png", "NOTICE", ".claude/skills/example"):
+        for path in ("postman/reference.md", "images/example.png", "NOTICE", ".claude/skills/example"):
             self.assertTrue(pr_gate.selects(spec, [path]), path)
+
+
+class RuleOwners(unittest.TestCase):
+    """infer_owner reports a miss instead of defaulting a skill-mapped rule (#321)."""
+
+    def test_keyword_match_wins(self):
+        self.assertEqual(analyzer.infer_owner("sfdmu-csv-data.mdc", "sfdmu-data-plans/SKILL.md"),
+                         "SFDMU Data Plans")
+
+    def test_standalone_rule_gets_default(self):
+        self.assertEqual(analyzer.infer_owner("analysis-artifacts.mdc", ""), analyzer.DEFAULT_OWNER)
+
+    def test_skill_mapped_miss_is_unmapped_not_default(self):
+        self.assertEqual(analyzer.infer_owner("bre.mdc", "expression-sets/SKILL.md"),
+                         analyzer.UNMAPPED_OWNER)
+
+    def test_check_fails_on_unmapped_rule(self):
+        rule = analyzer.RuleInfo(path=".cursor/rules/bre.mdc", name="bre.mdc", globs=(),
+                                 equivalent_skill="expression-sets/SKILL.md", standalone=False,
+                                 has_do_not=True, listed_in_skill_readme=True,
+                                 owner=analyzer.UNMAPPED_OWNER)
+        real = analyzer.collect_rules
+        analyzer.collect_rules = lambda root: [rule]
+        try:
+            result = analyzer.check_rule_owners(REPO)
+        finally:
+            analyzer.collect_rules = real
+        self.assertFalse(result.ok)
+        self.assertIn("bre.mdc -> expression-sets/SKILL.md", result.detail)
+
+    def test_collection_error_fails_not_skips(self):
+        def boom(root):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        real = analyzer.collect_rules
+        analyzer.collect_rules = boom
+        try:
+            result = analyzer.check_rule_owners(REPO)
+        finally:
+            analyzer.collect_rules = real
+        self.assertFalse(result.ok)
+        self.assertFalse(result.skipped)
+        self.assertIn("could not collect rules", result.detail)
+
+    def test_invalid_utf8_rule_file_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rules_dir = Path(tmp, ".cursor", "rules")
+            rules_dir.mkdir(parents=True)
+            (rules_dir / "bad.mdc").write_bytes(b"---\nglobs: x\n---\n\xff\xfe not utf-8\n")
+            result = analyzer.check_rule_owners(Path(tmp))
+        self.assertFalse(result.ok)
+        self.assertIn("bad.mdc", result.detail)
+        self.assertIn("UnicodeDecodeError", result.detail)
+
+    def test_specific_doc_skills_beat_the_generic_doc_keyword(self):
+        self.assertEqual(analyzer.infer_owner("revenue-cloud-docs.mdc", "revenue-cloud-docs/SKILL.md"),
+                         "Revenue Cloud Docs")
+        self.assertEqual(analyzer.infer_owner("docgen.mdc", "document-generation/SKILL.md"),
+                         "Document Generation")
+        self.assertEqual(analyzer.infer_owner("doc-review.mdc", "doc-consistency/SKILL.md"),
+                         "Doc Consistency")
+
+    def test_check_fails_when_inference_contradicts_a_recommendation(self):
+        real = analyzer.RECOMMENDED_SKILL_RULES
+        analyzer.RECOMMENDED_SKILL_RULES = real + (analyzer.RecommendedSkillRule(
+            "x/SKILL.md", "doc-thing.mdc", ("x/**",), "Some Other Owner", "test"),)
+        try:
+            result = analyzer.check_rule_owners(REPO)
+        finally:
+            analyzer.RECOMMENDED_SKILL_RULES = real
+        self.assertFalse(result.ok)
+        self.assertIn("doc-thing.mdc -> Doc Consistency (declared Some Other Owner)", result.detail)
+
+    def test_repo_rules_all_have_owners(self):
+        self.assertTrue(analyzer.check_rule_owners(REPO).ok)
+
+    def test_success_detail_separates_inferred_from_defaulted(self):
+        rules = [
+            analyzer.RuleInfo(path="a", name="sfdmu-csv-data.mdc", globs=(),
+                              equivalent_skill="sfdmu-data-plans/SKILL.md", standalone=False,
+                              has_do_not=True, listed_in_skill_readme=True,
+                              owner="SFDMU Data Plans"),
+            analyzer.RuleInfo(path="b", name="analysis-artifacts.mdc", globs=(),
+                              equivalent_skill="", standalone=True, has_do_not=True,
+                              listed_in_skill_readme=True, owner=analyzer.DEFAULT_OWNER),
+        ]
+        real = analyzer.collect_rules
+        analyzer.collect_rules = lambda root: rules
+        try:
+            detail = analyzer.check_rule_owners(REPO).detail
+        finally:
+            analyzer.collect_rules = real
+        self.assertIn("1 inferred, 1 stand-alone defaulted", detail)
 
 
 if __name__ == "__main__":

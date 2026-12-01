@@ -13,8 +13,8 @@ Working document tracking what enablement artifacts exist across releases, what'
 | `256/` *(label only)* | 256 | Summer '25 | Exercises only (PDF) |
 | `258/` *(label only)* | 258 | Winter '26 | Exercise drafts (some incomplete, PDF) |
 | `260/` | 260 | Spring '26 | Reference — 10 per-release `.md` drafts complete |
-| `262/` | 262 | Summer '26 | **Prior GA reference** (the `262` maintenance branch) — feature index + Help snapshot (935 articles) landed; QB demo script drafted; per-area Hands-On extracts pending master sign-off |
-| `264/` | 264 | Winter '27 | **Current release cycle — now on `main`** (preview / pre-GA) — scaffold only. Blocked on the 264 feature index, which is itself blocked on release notes (feature freeze 2026-08-14; GA waves 2026-09-05 → 2026-10-10) |
+| `262/` | 262 | Summer '26 | **Prior GA reference** — feature index + Help snapshot (935 articles) landed; QB demo script drafted; per-area Hands-On extracts pending master sign-off |
+| `264/` | 264 | Winter '27 | **Current release cycle** — scaffold only. The 264 Help snapshot (1,703 articles) and feature index are populated from the Help corpus; authoring is blocked on tier verification; the Revenue release notes are captured (PR #480) and cross-referenced into it, with note-backed rows provisionally GA, Invoice Risk Scoring Pilot and three note-less New rows tier-unknown until confirmed at GA (feature freeze 2026-08-14; GA waves 2026-09-05 → 2026-10-10) |
 
 > *Label only* = the **`248/`–`258/`** values appear in carry-forward citations across the catalog as non-clickable identifiers for external PDFs that live outside git (see `docs/enablement/README.md` § *Directory map*). They are **not** directories in this checkout. `260/`, `262/`, and `264/` exist as real per-release directories.
 
@@ -40,7 +40,7 @@ Legend: ✅ have it · ⚠️ partial/draft · ❌ missing · — not in journey
 | Advanced Approvals           | ❌ not started | ⏳ pending | ⚠️ draft v0.1 | ❌ in 258 (journey map shows it) | — (overview-only in Su'25) | ✅ Release Overview only | ✅ | — |
 | CLM / Contracts              | — (dropped in W'26 and later) | — (dropped in W'26 and later) | — | — (dropped in W'26) | — | ✅ | ✅ | — |
 
-Every 264 cell is `❌ not started` by design: authoring is gated on the 264 feature index, which is gated on release notes that have not published.
+Every 264 cell is `❌ not started` by design: authoring is gated on tier (GA/Beta/Pilot) verification. The Help-derived 264 feature index is cross-referenced against the captured 264 release notes. No note is labelled Beta or Pilot, so rows backed by a release note are provisionally GA. Invoice Risk Scoring is Pilot (Help titles), and three New rows with no note (Billing Start Month and Next Billing Date Override, Exclude From Billing, Custom Dynamic Addition Screen Flow) have no known tier; every tier still needs confirming on a live org at GA.
 
 ### Per-release SE/partner artifacts (non-extract)
 
@@ -48,8 +48,7 @@ In addition to the per-area Hands-On extracts tracked above, `docs/enablement/{v
 
 | File | Release | Status | Source |
 |---|---|---|---|
-| [`262/qb-demo-script.md`](262/qb-demo-script.md) | 262 | 🚧 Draft (preview release) | Generated 2026-05-24 via [`.cursor/skills/qb-demo-script/SKILL.md`](../../.cursor/skills/qb-demo-script/SKILL.md); pending SME pass for Setup-UI verification, Known-Bugs population, image capture, Slack canvas publish |
-| `264/qb-demo-script.md` | 264 | ❌ not started | Same skill; author once a 264 org shape is verified |
+| [`264/qb-demo-script.md`](264/qb-demo-script.md) | 264 | 🚧 Draft (relabeled from the 262 draft, 2026-10-29) | Generated 2026-05-24 via [`.cursor/skills/qb-demo-script/SKILL.md`](../../.cursor/skills/qb-demo-script/SKILL.md); pending SME pass for Setup-UI verification, Known-Bugs population, image capture, Slack canvas publish |
 
 ### Notes on draft state of 258 PDFs
 
@@ -111,10 +110,10 @@ Sorts cleanly by version, area is unambiguous, type suffix lets both kinds coexi
    - (a) migrate exercises that still reference older data shapes (Acme, Laptop Pro) onto the QuantumBit catalog?
    - (b) update QuantumBit-aligned exercises to reflect changes within QB itself (new products, restructured bundles, renamed fields)?
    - (c) both?
-2. ~~**Target release** — Is Winter '26 (258) the deliverable…~~ — **Resolved 2026-05-22.** 262 (Summer '26) is the current development cycle; 260 (Spring '26) is the prior GA reference. Master exercises target 262; 260 per-release extracts remain in the catalog as the prior-release authoring output. **(Superseded 2026-09-16 by the 264 cutover: `main` now carries the 264 / Winter '27 preview line; 262 is the prior GA reference on the `262` maintenance branch. See the version-mapping table above.)**
+2. ~~**Target release** — Is Winter '26 (258) the deliverable…~~ — **Resolved 2026-05-22.** 262 (Summer '26) is the current development cycle; 260 (Spring '26) is the prior GA reference. Master exercises target 262; 260 per-release extracts remain in the catalog as the prior-release authoring output. **(Superseded 2026-09-16 by the 264 cutover: `main` now carries the 264 / Winter '27 preview line; 262 is the prior GA reference on `release/262`. See the version-mapping table above.)**
 3. **Advanced Approvals** for 258 — needs to be authored from scratch? The journey map includes it, but no draft exists in the 258 folder. (Lower priority now that 260 has a `.md` draft.)
 4. **Recordings** — Winter '26 page in the journey map omits the "Recording" links every prior release had. Intentional (no recordings this cycle), or TODO?
 
 ---
 
-*Last updated: 2026-09-16 — synced the active-release rows to the 264 cutover: `main` now carries the 264 / Winter '27 preview (pre-GA) line, and 262 is the prior GA reference on the `262` maintenance branch. Prior: 2026-08-13 — added the 264 (Winter '27) column and per-release directory with the `264` branch cut.*
+*Last updated: 2026-09-16 — synced the active-release rows to the 264 cutover: `main` now carries the 264 / Winter '27 preview (pre-GA) line, and 262 is the prior GA reference on `release/262`. Prior: 2026-08-13 — added the 264 (Winter '27) column and per-release directory with the `264` branch cut.* <!-- release-ref: allow -->

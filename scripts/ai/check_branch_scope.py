@@ -33,15 +33,21 @@ yet and each signal is blind to one of those cases:
    is not upstream, so both signals reported clean on the shape signal 2 exists for.
 
    **A shared join is symmetric, so it cannot by itself say who inherited from
-   whom**, and four exclusions keep the signal from reporting the wrong branch.
+   whom**, and five exclusions keep the signal from reporting the wrong branch.
    Every one was a false positive before it was a guard:
 
-   - **Contained in the base.** The release integration PR (`264` -> `main`) has
+   - **Contained in the base.** The release integration PR (`preview/<n>` -> `main`) has
      the base branch itself as its head, so without this every branch merely *up
      to date* with base was reported -- and being behind base read cleaner than
      being current with it.
+   - **A merged-in join contained in the other PR's base.** Those commits have
+     merged there, so they are not that PR's work. A sync PR (`main` merged into `preview/<n>`; first seen in #471) shares main's merged commits with every open PR cut from `main`,
+     and was reported as stacked on all of them. Only joins reached through a
+     merge (off this head's first-parent line) qualify: the other base may itself
+     be an unmerged integration branch, and a branch *built on* it still carries
+     that work on its first-parent line.
    - **A fork's head.** Not in this checkout, and the `<remote>/<branch>` fallback
-     would resolve a fork PR on a branch named `264` or `main` to *our* branch of
+     would resolve a fork PR on a branch named `main` or `preview/<n>` to *our* branch of
      that name.
    - **A PR that targets this branch.** That is the declaration of a child stack:
      they are building on us. GitHub records it in `baseRefName`, which is worth
@@ -77,7 +83,7 @@ Exit status: 0 clean, 1 commits not owned by the branch, 2 usage/tool error. A
 missing `git`/`gh` gives 2, never 1, so a gate keyed on the status cannot call a
 branch dirty because a tool is absent.
 
-Verified by `tests/test_branch_scope.py` (74 checks) against throwaway repos, not
+Verified by `tests/test_branch_scope.py` (83 checks) against throwaway repos, not
 against this checkout's branches -- the #264-56 branches have since been rebuilt
 and merged, so a test reading real history would rot. It reproduces the #264-56
 shape (5 inherited + 3 own, reported 5 of 8), the rebase that fixes it, a
@@ -90,12 +96,13 @@ stubbed `gh`, which is what pins the exclusions above; an earlier version tested
 only `_is_ancestor` in isolation, and deleting the signal outright left the suite
 green. Each of these mutations now fails it: emptying the `others` loop,
 inverting the ancestor test at the call site or inside it, dropping `stacked`
-from the failure condition, disabling the containment or fork guard, and either
+from the failure condition, disabling the containment, other-base or fork guard
+(or dropping the other-base guard's first-parent scope), and either
 removing the fetch or letting it fail silently.
 
 Examples:
     python scripts/ai/check_branch_scope.py --pr 370       # both signals
-    python scripts/ai/check_branch_scope.py                # HEAD vs origin/264
+    python scripts/ai/check_branch_scope.py                # HEAD vs origin/main
     python scripts/ai/check_branch_scope.py --base origin/main --head my-branch
 """
 from __future__ import annotations
@@ -105,7 +112,11 @@ import json
 import subprocess
 import sys
 
-DEFAULT_BASE = "origin/264"
+# `main` is the permanent current line (README → Branch Information), never a release number:
+# release lines come and go three times a year, and a pinned default silently compared
+# against a retired line. Not `origin/HEAD`: that is a clone-local pointer that `git fetch`
+# doesn't refresh, so a clone made before a default-branch change keeps the old target.
+DEFAULT_BASE = "origin/main"
 
 
 class ToolError(Exception):
@@ -256,7 +267,7 @@ def _check(args, ap):
     # available, but only by asking for it with --no-fetch.
     if not args.no_fetch and "/" in base:
         candidate = base.split("/", 1)[0]
-        # A slash does not prove a remote: `--base release/262` is a local branch
+        # A slash does not prove a remote: `--base release/<n>` is a local branch
         # whose first segment is not a remote, and fetching 'release' would fail
         # for a reason that says nothing about staleness.
         if candidate in _run(["git", "remote"]).split():
@@ -271,7 +282,12 @@ def _check(args, ap):
 
     for ref in (base, head):
         if not _resolves(ref):
-            raise ToolError(f"{ref} does not resolve in this checkout")
+            # An explicit refspec: a bare `git fetch origin main` only fills FETCH_HEAD, and
+            # `git fetch origin` doesn't map main in a --single-branch clone.
+            hint = (" (fetch it with: git fetch origin +refs/heads/main:refs/remotes/origin/main,"
+                    " or pass --base)"
+                    if ref == DEFAULT_BASE else "")
+            raise ToolError(f"{ref} does not resolve in this checkout{hint}")
 
     own, foreign = [], []
     for line in _run(["git", "cherry", base, head]).splitlines():
@@ -279,11 +295,12 @@ def _check(args, ap):
         (foreign if mark == "-" else own).append(sha.strip())
 
     stacked = []
+    first_parent = None  # computed once, only when an other-base exclusion needs it
     for other in others:
         if other.get("isCrossRepository"):
             # A fork's head is not in this checkout, and `<remote>/<headRefName>`
             # would silently resolve to *our* branch of that name — so a fork PR on
-            # a branch called `264` or `main` would be compared against the wrong
+            # a branch called `main` or `preview/<n>` would be compared against the wrong
             # commits entirely. Signal 1 still covers this branch.
             continue
         ref = other["headRefOid"] if _resolves(other["headRefOid"]) \
@@ -293,7 +310,7 @@ def _check(args, ap):
         if _is_ancestor(ref, base):
             # Already contained in the base, so containing it says nothing about
             # this branch. Load-bearing for one case in particular: the release
-            # integration PR (`264` -> `main`) has the *base branch itself* as its
+            # integration PR (`preview/<n>` -> `main`) has the *base branch itself* as its
             # head, which is an ancestor of every branch that is up to date with
             # base. Without this, opening that PR fails every other branch in the
             # repo, and being *behind* base would read cleaner than being current
@@ -327,6 +344,28 @@ def _check(args, ap):
         bases = [b for b in _run(["git", "merge-base", "--all", ref, head],
                                  check=False).split() if b]
         outside = [b for b in bases if not _is_ancestor(b, base)]
+        # A join already inside the *other* PR's base, and brought in by a merge, is
+        # not that PR's work either: it has merged there, so it is upstream to them,
+        # and a branch that merged that line in is carrying merged work, not
+        # unmerged work of theirs. This is a sync PR (`main` merged into `preview/<n>`):
+        # every open PR cut from `main` since then shares main's merged commits with
+        # it, and without this each one was reported. A branch cut from another PR's
+        # *unmerged* commits still joins outside both bases, so it is still caught.
+        #
+        # "Brought in by a merge" is the off-first-parent test, and it is what keeps
+        # the other PR's base from being taken on trust: that base may itself be an
+        # unmerged integration branch. A branch *built on* it (A-B-F, targeting A,
+        # beside an open child A-B-C targeting A-B) has the join B on its own
+        # first-parent line, so it is still reported; a sync reaches B only through
+        # the merge's second parent.
+        other_base = (f"{remote}/{other['baseRefName']}"
+                      if other.get("baseRefName") else None)
+        if other_base and other_base != base and _resolves(other_base):
+            if first_parent is None:
+                first_parent = set(_run(["git", "rev-list", "--first-parent",
+                                         head, f"^{base}"]).split())
+            outside = [b for b in outside
+                       if b in first_parent or not _is_ancestor(b, other_base)]
         if not outside:
             continue
         join = outside[0]
