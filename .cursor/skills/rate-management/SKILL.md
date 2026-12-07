@@ -9,6 +9,11 @@ description: >-
   or activating a rating procedure, or asking why a rate is missing or wrong. Use
   usage-consumption to build, rate and verify metered demos, and expression-sets for
   generic procedure authoring.
+metadata:
+  area: transactions
+  title: "Rate Management"
+  router: "Set up rate cards, tiers, rating and rating discovery procedures for usage products"
+  version: "1.0.0"
 ---
 
 # Rate Management — Rates, Adjustments and Rating Procedures

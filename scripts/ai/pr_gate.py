@@ -96,18 +96,18 @@ DEPS = {
 # What `--requirements` emits, so CI installs only what the selection needs. CumulusCI is
 # pinned to the version `prepare-rlm-org.yml` installs: two workflows resolving different
 # CumulusCI versions would let a flow-citation check pass here and fail there.
-PINS = {"cumulusci": "cumulusci==4.10.1", "robotframework": "robotframework>=7.5.1,<8",
+PINS = {"cumulusci": "cumulusci==4.11.0", "robotframework": "robotframework>=7.5.1,<8",
         "robotframework-seleniumlibrary": "robotframework-seleniumlibrary>=6.9.0,<7"}
 
 # Installed alongside a package. CumulusCI 4.8.1 needed setuptools for `fs` -> `pkg_resources`;
 # 4.10.1 dropped `fs`, so this is now only the same `setuptools>=75.4` floor that
 # `prepare-rlm-org.yml`, the Docker image and `update-toolchain.sh` install (snowfakery expects
-# a modern setuptools). It is uncapped: a fresh CumulusCI 4.10.1 venv imports and runs `cci`
+# a modern setuptools). It is uncapped: a fresh CumulusCI 4.11.0 venv imports and runs `cci`
 # with setuptools 84, which has no `pkg_resources`. Emitting it here keeps the installs in step.
 CO_REQUIRES = {"cumulusci": ["setuptools>=75.4"]}
 
 # Install stages: `--requirements --stage N` prints only stage N, and CI runs one `pip install`
-# per stage, in order. CumulusCI 4.10.1 declares `robotframework-seleniumlibrary<6` and
+# per stage, in order. CumulusCI 4.11.0 declares `robotframework-seleniumlibrary<6` and
 # `selenium<4`, while the Robot suites need seleniumlibrary>=6.9.0,<7 and selenium>=4.54
 # (robot/requirements.txt), so one `pip install` of both is ResolutionImpossible. Production
 # resolves it the same way this does: `prepare-rlm-org.yml` installs cumulusci, then
@@ -1107,7 +1107,11 @@ CHECKS = [
         # robot/requirements.txt is read by the suite, which asserts the Robot Framework and
         # SeleniumLibrary pins here equal the ones declared there, so an edit to either side
         # has to run it.
+        #
+        # .claude/skill-manifest.yml because the suite reads the generated files the manifest
+        # declares, which analyze_agent_tooling.py now takes from it instead of a hardcoded list.
         triggers=["scripts/ai/", "tests/", ".github/workflows/prepare-rlm-org.yml",
+                  ".claude/skill-manifest.yml",
                   ".github/workflows/pr-checks.yml", "robot/requirements.txt"],
         deps=[], gating=True,
     ),
@@ -1231,6 +1235,7 @@ STDLIB_SUITES = [
     "tests/test_df_workshop_replay.py",
     "tests/test_expression_sets_toolkit.py",
     "tests/test_fix_scratch_identity.py",
+    "tests/test_generate_skill_manifest.py",
     "tests/test_harness.py",
     "tests/test_implementation_planning_ledger.py",
     "tests/test_manage_expression_sets_constraint_activation.py",
@@ -1238,10 +1243,12 @@ STDLIB_SUITES = [
     "tests/test_manage_flows.py",
     "tests/test_mcp_scripts_security.py",
     "tests/test_org_cleanup.py",
+    "tests/test_patch_liable_summary_dpe.py",
     "tests/test_post_process_extraction.py",
     "tests/test_procedure_plan_overlay_activation.py",
     "tests/test_project_memory_schema.py",
     "tests/test_qb_multicurrency_data.py",
+    "tests/test_qb_usage_orchestrate.py",
     "tests/test_qb_usage_report.py",
     "tests/test_record_action_helper.py",
     "tests/test_renewal_bucket_planner.py",

@@ -4,6 +4,11 @@ description: >-
   Build, rate, verify, and reset metered Revenue Cloud consumption demos. Use when
   creating usage-entitled assets, recording usage, configuring commitments,
   orchestrating drawdown and rating, or diagnosing zero or incorrect rated summaries.
+metadata:
+  area: transactions
+  title: "Usage & Consumption"
+  router: "Build, rate, and verify metered consumption demos; set up usage resources and policies"
+  version: "1.0.0"
 ---
 
 # Usage & Consumption — Building, Rating, and Verifying Metered Demos
@@ -70,6 +75,12 @@ End-user runbook: `docs/guides/usage-consumption-runbook.md`.
   one org]; see decision-tables rule 1), but on an older org
   nothing re-syncs the table and consumption rates at the undiscounted anchor rate with no
   error. Check `LastSyncDate` is after the `AssetRateAdjustment` rows
+- **DO NOT** read a zero `UsageBillingPeriodItem.OverageAmount` on an asset with no
+  commitment as "nothing to bill" when its rated summary is non-zero. The platform's
+  `Create_Liable_Summary_v4` DPE bills that overage as 0 (an `ISNULL` branch on the missing
+  commitment rate). `prepare_rating` step 9 (`patch_liable_summary_dpe`) patches it. An org
+  built earlier needs that task run by hand, then the row reset to `LiableSummaryComplete`
+  and orchestrated again [Measured: 2026-12-07, 264, scratch, one org; todo 047]
 - **DO NOT** read a non-zero `UsageRatableSummary.OverageQuantity` as commitment
   exhaustion — on ordinary rows it mirrors `TierQuantity` and means "beyond the
   included allowance"
@@ -142,7 +153,7 @@ sf apex run --file scripts/apex/consumeUsageProfile.apex --target-org <alias>
 ### 3. Orchestrate
 
 ```bash
-python scripts/qb_usage.py orchestrate --org <alias> [--passes N] [--interval SECS]
+python scripts/qb_usage.py orchestrate --org <alias> [--passes N] [--interval SECS] [--quiet-window SECS]
 ```
 
 Rating is asynchronous and multi-stage, and zero pending journals means
@@ -157,8 +168,13 @@ jobs. **Branch on the exit code, not on the last line of output:**
 
 The command polls the rating jobs itself, so exit `0` already covers them; treat exit
 `1` as "check again", not as a failed run. Contract is stated at the top of
-`scripts/qb_usage.py`. A job that starts after the final poll is the one case the exit
-code cannot cover, so confirm before verifying:
+`scripts/qb_usage.py`. The chain runs its steps a few seconds apart, ending with
+`Create_Liable_Summary_v4`, so between two steps nothing is running yet rating is not done.
+Exit `0` therefore needs two looks `--quiet-window` seconds apart (default 60) with no job
+running and none created between them. Once no journal is pending, later passes stop re-running
+orchestration and only poll: each run restarts the chain, so re-running it every pass kept
+the chain busy and the command exited `1` on a healthy org. A step that starts later than that window after the
+previous one is the case the exit code cannot cover, so confirm before verifying:
 
 ```bash
 sf data query -q "SELECT BatchJobDefinitionName, Status FROM BatchJob WHERE CreatedDate = TODAY AND Status != 'Completed'" --target-org <alias>

@@ -6,6 +6,11 @@ description: >-
   answering questions about RLM API endpoints. Covers PCM, Product Discovery,
   Configurator, Pricing, Rate Management, Transaction Management, Usage
   Management, Billing, and Context Service APIs.
+metadata:
+  area: knowledge
+  title: "Business APIs"
+  router: "Use Revenue Cloud REST APIs"
+  version: "1.0.0"
 ---
 
 # Revenue Cloud Business APIs
@@ -19,8 +24,8 @@ Paths are relative to `/services/data/v68.0/` but span several resource families
 `/asset-management/`), not a single `/connect/` prefix.
 Check `.claude/skill-manifest.yml` (`salesforce_release_active`) for the active release; while
 that release is pre-GA, treat a live org as ground truth over the docs.
-The downloadable Postman collection JSON under `postman/` is the prior v66.0 baseline
-(see `docs/api/README.md`). The viewer at `docs/api/index.html` is hand-maintained, so the
+The downloadable Postman collection JSON under `postman/` follows the 264 (v68.0) guide and has
+been run against a live 264 org (todo 573; `postman/README.md` says what could not be confirmed there). The viewer at `docs/api/index.html` is hand-maintained, so the
 Markdown references win on any disagreement.
 
 ## Quick Rules

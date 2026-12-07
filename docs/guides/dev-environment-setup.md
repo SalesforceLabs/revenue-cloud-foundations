@@ -37,7 +37,7 @@ ends up with the same layered structure — not the same exact patch versions.
 | **Homebrew** | macOS pkg installer (one-time) | Package manager for everything below | latest |
 | **direnv** | `brew install direnv` | Per-project env activation on `cd` | latest |
 | **nvm** | `brew install nvm` | Node version manager | latest |
-| **Node.js** | `nvm install 24` | JavaScript runtime for `sf` CLI | major line pinned in `.nvmrc` (`24`) |
+| **Node.js** | `nvm install 26` | JavaScript runtime for `sf` CLI | major line pinned in `.nvmrc` (`26`) |
 | **pyenv** | `brew install pyenv` | Python version manager | latest |
 | **OpenSSL 3** | `brew install openssl@3` | TLS library the pyenv Python 3.13 builds link against | `openssl@3`; keep installed — see [OpenSSL 4 migration](#cci-breaks-after-brew-upgrade-homebrew-openssl-4-migration) |
 | **Python** | `pyenv install $(pyenv latest -k 3.13)` | Runtime for CumulusCI + scripts | major.minor line (`3.13`) |
@@ -52,7 +52,7 @@ ends up with the same layered structure — not the same exact patch versions.
 
 **Pin philosophy:**
 - **Major line, not minor.** Patch versions move forward automatically. Bumping
-  a major line (Python 3.13 → 3.14, Node 24 → 26) is a deliberate, tested
+  a major line (Python 3.13 → 3.14, Node 26 → 27) is a deliberate, tested
   change: Python's line is `PY_LINE` in `scripts/bash/update-toolchain.sh`, and
   Node's is `.nvmrc`, which the Dockerfile's `NODE_MAJOR`, CI's setup-node and
   `package.json`'s `engines` must match (`tests/test_node_line.py` checks it).
@@ -423,7 +423,7 @@ tracked, so git overwrites local edits to it, and `direnv allow` is needed again
 python --version
 # → 3.13.x (set by PYENV_VERSION environment variable)
 pyenv version
-# → v24.x (the line pinned in .nvmrc)
+# → v26.x (the line pinned in .nvmrc)
 node --version
 # → CumulusCI 4.x
 cci --version
@@ -469,7 +469,7 @@ The script handles:
    another line or several versions is left alone. Virtualenvs built on the old
    patch aren't affected either way: they record its path, and break only if that
    patch is uninstalled
-3. `nvm install <line> --latest-npm` with `<line>` read from `.nvmrc` (`24`;
+3. `nvm install <line> --latest-npm` with `<line>` read from `.nvmrc` (`26`;
    the script stops if `.nvmrc` doesn't hold a bare major), then
    `nvm alias default <line>`, so new shells outside the repo get it too.
    Then, only if the version changed,
@@ -498,16 +498,16 @@ The script handles:
    requires modern setuptools. The historical `<71` pin (older docs)
    is **incompatible**; see the [local installation guide](local-installation.md#step-7--install-cumulusci), *Note on setuptools*. Note CI
    (`.github/workflows/prepare-rlm-org.yml`) installs the same
-   `setuptools>=75.4` with no upper bound, now that it pins CCI 4.10.1.
-   Then `pipx inject --force cumulusci -r robot/requirements.txt`: CCI 4.10.1
+   `setuptools>=75.4` with no upper bound, now that it pins CCI 4.11.0.
+   Then `pipx inject --force cumulusci -r robot/requirements.txt`: CCI 4.11.0
    declares `selenium<4` and `robotframework-seleniumlibrary<6`, so
    `pipx upgrade cumulusci` downgrades the Robot packages, and this puts the
    repo's pins back. `validate_setup` checks a version floor for selenium only,
    so it wouldn't catch an old SeleniumLibrary.
    CCI's pin covers only its own Salesforce Robot library, which this repo
    doesn't use; the repo's suites need selenium 4, and CI's build runs CCI
-   4.10.1 with these pins. So `pipx runpip cumulusci check` reporting
-   `cumulusci 4.10.1 has requirement selenium<4` and
+   4.11.0 with these pins. So `pipx runpip cumulusci check` reporting
+   `cumulusci 4.11.0 has requirement selenium<4` and
    `… robotframework-seleniumlibrary<6` is expected: leave it.
 7. `sf plugins update`
 8. Gate interpreter — if `<main checkout>/.venv` exists, rebuilds it with
@@ -564,7 +564,7 @@ python3 scripts/ai/gate_python.py
 
 ### Bumping a major line
 
-When Python 3.14 stabilizes for CCI, or Node 26 becomes LTS:
+When Python 3.14 stabilizes for CCI, or the next Node major becomes LTS:
 
 1. Python: edit `PY_LINE` at the top of `scripts/bash/update-toolchain.sh`.
    Node: edit `.nvmrc`, and in the same change the Dockerfile's `NODE_MAJOR`,
@@ -600,7 +600,7 @@ When Python 3.14 stabilizes for CCI, or Node 26 becomes LTS:
 For a clean macOS workstation, in order:
 
 1. **System bootstrap** — follow the [local installation guide](local-installation.md#macos-environment-setup-homebrew--pyenv--nvm), *macOS Environment Setup*,
-   Steps 1–11. That installs Homebrew, git, gh, GCM, nvm + Node 24 (the line pinned in `.nvmrc`),
+   Steps 1–11. That installs Homebrew, git, gh, GCM, nvm + Node 26 (the line pinned in `.nvmrc`),
    pyenv + Python 3.13.x, the gate interpreter `.venv` (Step 6), pipx,
    CumulusCI, sf CLI, and SFDMU.
 2. **Add direnv** — `brew install direnv`.
@@ -862,7 +862,7 @@ Python's own error and a `pyenv install --force <version>` hint: with
 install is broken. Confirm with
 `brew info openssl@3` (shows `Installed (on request)`) and `cci version`.
 
-Why not rebuild on OpenSSL 4 — the toolchain can't move yet. CumulusCI 4.10.1
+Why not rebuild on OpenSSL 4 — the toolchain can't move yet. CumulusCI 4.11.0
 requires Python `<3.14`, and CPython 3.13 does not support OpenSSL 4 (support
 landed in 3.14.6+ and 3.15). Keep `openssl@3` installed until the Python line
 moves past 3.13 (see [Bumping a major line](#bumping-a-major-line)). The
@@ -930,8 +930,8 @@ Symptom: `npm` or `sf` fail with `UNABLE_TO_GET_ISSUER_CERT_LOCALLY` or
 downloads Node, and the version index it resolves versions from, with `curl`
 (or `wget` if `curl` is missing), and neither reads it. nvm fetches that index
 silently, so a certificate problem shows only as a version that isn't found:
-``Version '24' not found - try `nvm ls-remote` …`` for an explicit version
-such as `24` (what `update-toolchain.sh` installs, from `.nvmrc`; nvm prints the
+``Version '26' not found - try `nvm ls-remote` …`` for an explicit version
+such as `26` (what `update-toolchain.sh` installs, from `.nvmrc`; nvm prints the
 version as you typed it), or
 ``Version '' (with LTS filter) not found - try `nvm ls-remote --lts` …`` for
 `lts/*`.
@@ -1062,20 +1062,40 @@ directly, so behind an explicit proxy use `npm ping` instead.
 ### More than one `sf` install
 This guide installs `sf` with npm, but a Homebrew package, the standalone installer or a
 managed-workstation tool can put a second one on PATH. `sf` runs the first one. An update
-(`npm install -g @salesforce/cli` for an npm install, `brew upgrade` for Homebrew, `sf update` for
+(`npm install -g @salesforce/cli` for an npm install, `brew upgrade sf` for Homebrew, `<its path> update` for
 the standalone installer) reaches only the install it targets, so the two can drift apart in
 version. Plugins are shared between them (see below). A standalone install also bundles its own
-Node, so `sf --version` can report a Node that isn't the one `.nvmrc` pins.
-`cci task run validate_setup` names the `sf` that runs, with its path and install method, and
-WARNs when another one is later on PATH. `scripts/bash/update-toolchain.sh` updates only the one
-that runs and names the others it left alone. To see them yourself:
+Node, so `sf --version` can report a Node that isn't the one `.nvmrc` pins. To see them:
 
 ```bash
 which -a sf sfdx
 sf --version
 ```
 
-Keep one. To keep the npm install, uninstall the other with the tool that installed it
+One second install is supported: the npm `sf` under nvm's Node runs in the repo shell, where
+`.envrc` puts nvm's Node first, and one standalone or Homebrew `sf` runs in the shells that start
+with it first, such as a login shell outside the repo (a managed workstation's own install, for
+example, that other tools expect). A non-login shell outside the repo (an agent, an IDE task)
+still gets nvm's `default` Node first from `~/.zshenv`, so it runs the npm `sf`. To see which one
+a shell runs, `which -a sf` and `sf --version` there.
+`cci task run validate_setup` names the `sf` that runs, with its path and install method, and for
+this arrangement passes and names the other copy while both report the same version. It WARNs
+when the versions differ or the other one can't report its version, when a second npm copy is on
+PATH, when more than one other install is, when an install's method can't be told, or when the
+repo shell runs a non-npm `sf` ahead of the npm one. That last one means `.envrc` isn't loaded
+(`direnv allow`), or the shell is a login shell that started in the repo, which keeps the system
+and Homebrew paths ahead of nvm's Node: open the terminal outside the repo and `cd` in
+([why](#zprofile--runs-in-login-shells-only)).
+
+`scripts/bash/update-toolchain.sh` updates only the `sf` that runs, which in a shell where nvm's
+Node comes first is the npm one, and names the others it left alone. A Homebrew copy, whether it
+runs or not, is upgraded by step 1's `brew upgrade --formula` unless the formula is pinned (the sf
+step doesn't run `sf update` on it, which a Homebrew install refuses), though its bottle can trail
+npm's `latest` by days, which `validate_setup` reports as a version difference until it catches up. Update a standalone copy by
+its full path (`/path/to/that/sf update`): a bare `sf update` reaches whichever `sf` runs first in
+that shell, which can be the npm one. A managed-workstation install may also update itself.
+
+To keep one instead: to keep the npm install, uninstall the other with the tool that installed it
 (`brew uninstall sf`, or the standalone installer's uninstaller). To keep the other one, run
 `npm uninstall -g @salesforce/cli`. `sfdx` can resolve to a different install than `sf`, since
 some installs link only `sf`; after the removal it may disappear from PATH. Plugins (SFDMU and
@@ -1114,7 +1134,7 @@ If your pipx CumulusCI was built on Python 3.10, `pipx upgrade` can't install 4.
 `pipx reinstall cumulusci --python "$(pyenv prefix)/bin/python3"` and the same
 Robot re-inject, or `scripts/bash/update-toolchain.sh`.
 
-CI (`.github/workflows/prepare-rlm-org.yml`) pins 4.10.1. The repo no longer
+CI (`.github/workflows/prepare-rlm-org.yml`) pins 4.11.0. The repo no longer
 exports the old `SF_TEMP_SHOW_SECRETS=true` shim for CumulusCI (a few scripts
 still set it on their own `sf` calls); if you added it to `~/.zshenv`
 or a LaunchAgent, remove it (see

@@ -4,6 +4,11 @@ description: >-
   Create renewal-ready Revenue Cloud assets through Quote to Order to Activation,
   distributed across renewal expiry windows. Use when preparing renewal test data or
   adding multi-year Renewal, Upsell, and Downsell lifecycle event history.
+metadata:
+  area: transactions
+  title: "Renewal Asset Creation"
+  router: "Create renewal-ready assets across the 4 expiry windows + layer lifecycle event history"
+  version: "1.0.0"
 ---
 
 # Renewal Asset Creation — expiry-bucket spread + lifecycle event history

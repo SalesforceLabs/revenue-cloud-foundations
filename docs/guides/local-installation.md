@@ -71,7 +71,7 @@ gh auth login
 
 > **Why nvm over `brew install node`?** Homebrew installs a single Node version system-wide. nvm lets you pin projects to specific Node versions and keeps global npm packages (like `@salesforce/cli`) tied to the version they were installed with.
 >
-> **Node.js 24, the line pinned in `.nvmrc`:** the repo's `.envrc` puts its newest installed patch, the one a bare `nvm use` would pick, first on PATH (with Homebrew's nvm, or one from nvm's own installer in `$NVM_DIR` or `$XDG_CONFIG_HOME/nvm`), `package.json` declares `engines.node: >=24`, and the Docker image and the build workflow use Node 24 too. The line moves only by a deliberate change to `.nvmrc` (see [Bumping a major line](dev-environment-setup.md#bumping-a-major-line)).
+> **Node.js 26, the line pinned in `.nvmrc`:** the repo's `.envrc` puts its newest installed patch, the one a bare `nvm use` would pick, first on PATH (with Homebrew's nvm, or one from nvm's own installer in `$NVM_DIR` or `$XDG_CONFIG_HOME/nvm`), `package.json` declares `engines.node: >=26`, and the Docker image and the build workflow use Node 26 too. The line moves only by a deliberate change to `.nvmrc` (see [Bumping a major line](dev-environment-setup.md#bumping-a-major-line)).
 
 ```bash
 # Install nvm via Homebrew, and create the directory nvm keeps Node versions in
@@ -122,14 +122,14 @@ step 3.
 # Load the new ~/.zshenv into this shell
 source ~/.zshenv
 
-# Install the repo's Node line (the major in .nvmrc) — the newest 24.x
-nvm install 24
+# Install the repo's Node line (the major in .nvmrc) — the newest 26.x
+nvm install 26
 
 # Make it the default for all new shells
-nvm alias default 24
+nvm alias default 26
 
 # Verify
-# Should show v24.x
+# Should show v26.x
 node --version
 npm --version
 ```
@@ -146,7 +146,7 @@ brew uninstall node
 
 [pyenv](https://github.com/pyenv/pyenv) lets you install and switch between Python versions without touching the system Python.
 
-**Python 3.13 is the line this repository pins** (CI, the Docker image and `update-toolchain.sh` use it; 3.12 also works with CCI 4.x). CumulusCI 4.10.1 requires `<3.14`, so avoid Python 3.14 for CCI.
+**Python 3.13 is the line this repository pins** (CI, the Docker image and `update-toolchain.sh` use it; 3.12 also works with CCI 4.x). CumulusCI 4.11.0 requires `<3.14`, so avoid Python 3.14 for CCI.
 
 ```bash
 # Install pyenv, plus OpenSSL 3 for the Python 3.13 build (see the note below)
@@ -223,7 +223,7 @@ This `.venv` is also the **gate interpreter**: the Python that runs the pre-merg
 "$(pyenv prefix "$(pyenv latest 3.13)")/bin/python3" -m venv .venv
 
 # Install everything pr_gate.py needs to run all of its checks (including cumulusci), one
-# stage at a time: CumulusCI first, then the Robot packages, which CumulusCI 4.10.1's declared
+# stage at a time: CumulusCI first, then the Robot packages, which CumulusCI 4.11.0's declared
 # caps on seleniumlibrary and selenium contradict. pip's closing conflict warning is expected
 # (prepare-rlm-org.yml and the Docker image install the same way). On an existing venv, stage 1
 # downgrades the Robot packages and stage 2 restores them; if stage 2 fails, rerun it.
@@ -292,7 +292,7 @@ Install `@salesforce/cli` via npm using the nvm-managed Node from Step 3. This i
 npm install -g @salesforce/cli
 
 # Verify (must be 2.x or later)
-# Check CLI >=2 and Node 24 (the line pinned in .nvmrc); platform/architecture and patch versions vary
+# Check CLI >=2 and Node 26 (the line pinned in .nvmrc); platform/architecture and patch versions vary
 sf --version
 ```
 
@@ -392,13 +392,13 @@ If any command returns "not found", check that `~/.zshenv` contains the blocks f
 ### Ongoing toolchain maintenance
 
 Once the bootstrap above is complete, ongoing updates (new Python patches,
-Node 24 refreshes, sf/CCI/SFDMU upgrades) are handled by a single script:
+Node 26 refreshes, sf/CCI/SFDMU upgrades) are handled by a single script:
 
 ```bash
 scripts/bash/update-toolchain.sh
 ```
 
-It walks `brew update` → keep `openssl@3` installed on request → `brew upgrade --formula` (casks are yours to upgrade) → latest patch in your pinned Python line (stopping if it can't import `ssl`) → the newest patch of the Node line in `.nvmrc` → the `sf` that runs, via `npm install -g` for an npm install or `sf update` for an installer-based one (other copies on PATH are named, not updated) → CCI reinstall/upgrade → Robot pins re-injected → `sf plugins update` → gate interpreter `.venv` refresh (if it exists) → `cci task run validate_setup`. Major-line pins: Python's (3.13) is at the top of the script, Node's (24) is `.nvmrc`.
+It walks `brew update` → keep `openssl@3` installed on request → `brew upgrade --formula` (casks are yours to upgrade) → latest patch in your pinned Python line (stopping if it can't import `ssl`) → the newest patch of the Node line in `.nvmrc` → the `sf` that runs, via `npm install -g` for an npm install or `sf update` for an installer-based one (other copies on PATH are named, not updated) → CCI reinstall/upgrade → Robot pins re-injected → `sf plugins update` → gate interpreter `.venv` refresh (if it exists) → `cci task run validate_setup`. Major-line pins: Python's (3.13) is at the top of the script, Node's (26) is `.nvmrc`.
 
 For the full architecture — shell config responsibilities, the per-project `.envrc` pattern via [direnv](https://direnv.net/), troubleshooting, and instructions for replicating on a new workstation — see [`docs/guides/dev-environment-setup.md`](dev-environment-setup.md).
 
@@ -428,7 +428,7 @@ For the full architecture — shell config responsibilities, the per-project `.e
    - Configured automatically after installation
 
 4. **Salesforce CLI** (`sf` CLI)
-   - Version 2.x or later; use Node.js 24, the line pinned in `.nvmrc`, to meet this repository's npm engine requirement (`engines.node: >=24`)
+   - Version 2.x or later; use Node.js 26, the line pinned in `.nvmrc`, to meet this repository's npm engine requirement (`engines.node: >=26`)
    - Installation (macOS): `npm install -g @salesforce/cli` — see https://developer.salesforce.com/tools/salesforcecli
    - Verify: `sf --version`
 
@@ -446,12 +446,12 @@ For the full architecture — shell config responsibilities, the per-project `.e
    - Documentation: https://help.sfdmu.com/
 
 7. **Node.js** — required by the `sf` CLI and SFDMU plugin
-   - Use **Node 24**, the line pinned in `.nvmrc` (`package.json` declares `engines.node: >=24`; the Docker image and the build workflow use 24)
-   - Installation (macOS): `brew install nvm` then `nvm install 24` (recommended) — see Step 3 in the macOS setup guide
+   - Use **Node 26**, the line pinned in `.nvmrc` (`package.json` declares `engines.node: >=26`; the Docker image and the build workflow use 26)
+   - Installation (macOS): `brew install nvm` then `nvm install 26` (recommended) — see Step 3 in the macOS setup guide
    - Verify: `node --version`
 
 8. **Python** (for custom tasks and the repo's AI/schema-diff scripts)
-   - Python 3.11 to 3.13 (CumulusCI 4.10.1 requires `>=3.11,<3.14`); **3.13 recommended** (what the CI workflow, the Docker image, `update-toolchain.sh` and the dev-environment-setup guide use; 3.12 also works; 3.14 is outside CumulusCI's supported range). (The standalone schema-diff and skill-manifest scripts need only 3.10.)
+   - Python 3.11 to 3.13 (CumulusCI 4.11.0 requires `>=3.11,<3.14`); **3.13 recommended** (what the CI workflow, the Docker image, `update-toolchain.sh` and the dev-environment-setup guide use; 3.12 also works; 3.14 is outside CumulusCI's supported range). (The standalone schema-diff and skill-manifest scripts need only 3.10.)
    - macOS: use [pyenv](https://github.com/pyenv/pyenv) — `brew install pyenv` — to manage versions
    - Required packages are included with CumulusCI; use a venv for local script development
    - The repo's `.venv` is also the gate interpreter for `scripts/ai/pr_gate.py`: create it with Python 3.13 and install the gate requirements into it (see [Step 6](#step-6--create-and-activate-a-virtual-environment-venv))
