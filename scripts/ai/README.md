@@ -98,6 +98,69 @@ unaudited**, with the run passing, when it is absent. Without that split, `--che
 every fresh clone and in CI while passing on the one workstation holding the clone, which is
 what made it unfit to be a gating check. Covered by `tests/test_skill_manifest_audit.py`.
 
+`--check` also fails when `foundations.skills`, the `AGENTS.md` skill list or the router in
+`.cursor/skills/README.md` is not what `generate_skill_manifest.py` would write, so a new
+skill, sub-file or link to another skill that was never added to them fails the gate.
+
+It also checks the hand-kept fields consumers read. On any skill entry: `visibility`
+(`public`, `internal` or `artifacts`; default `public`) must be `public`, because this
+manifest is public and the other two belong only in a private overlay; `home` (default: the
+section the entry is in) must name a repo section, `foundations` or `pmos`; `ssot_domain`
+must be a list of non-empty strings, and no two entries may claim the same domain. Each
+`foundations.condensations` item is `{path, canonical}`: both files must exist and no `path`
+may repeat.
+
+### `generate_skill_manifest.py`
+
+Regenerates the parts of `foundations.skills` that the skill tree can prove, and the two
+skill indexes. Run it after adding a skill folder or a skill sub-file, or editing a skill's
+`metadata:`; it needs only the standard library.
+
+```bash
+python scripts/ai/generate_skill_manifest.py            # rewrite the manifest and both indexes
+python scripts/ai/generate_skill_manifest.py --check    # exit 1 and print the diff instead
+```
+
+- **Generated:** one entry per `.cursor/skills/<id>/SKILL.md`, its `path`, its `version`
+  (right after `path`, copied from the SKILL.md `metadata:` map; removed when the skill has
+  none), and its `sub_skills` (every other `.md` in the folder that git tracks or would add,
+  minus `auto_generated_subfiles`). Listed files keep their order, new files follow in path
+  order, and a listed file inside the folder is dropped only when it is gone. A new
+  skill's entry takes its `purpose` from the SKILL.md `description`. `related_skills`
+  lists, sorted, the other skills its SKILL.md or sub-files link to: a Markdown link
+  outside code and comments (read as `analyze_agent_tooling.py`'s link check reads
+  them) whose target, resolved against the linking file (`#fragment` dropped; URLs and
+  absolute paths skipped), lands in another skill folder.
+  It goes after `sub_skills`, is left out when empty, and is rewritten whole each run.
+  There is no `cliTools` field: nothing reads one, and it would be a hand-kept list.
+- **Kept as written:** `purpose` once set, every other field, comments, `sub_skills` items
+  outside the skill folder, and everything outside `foundations.skills`.
+- **Left for a person:** a skill list outside the shape it edits (entries at `    - id:`,
+  fields at six spaces, list items and comments at eight; a comment between entries is
+  the usual cause), an entry whose folder is gone, a `sub_skills` list holding a comment,
+  a non-empty inline list, a new file whose name would need YAML quoting, a skill PMOS
+  consumes (non-empty `consumed_by_pmos`) with no metadata `version`, or a `version` that
+  is not `MAJOR.MINOR.PATCH`. Each is reported and left unchanged. A new skill whose
+  description is missing, cannot be decoded, or has both quote kinds gets no entry, so the
+  check keeps failing until the description or a hand-written entry fixes it.
+
+- **Skill indexes:** the `AGENTS.md` list under `## AI Agent Skill Index` and the router
+  tables under `## Skill Router` in `.cursor/skills/README.md` are rewritten between their
+  `<!-- BEGIN GENERATED: skill index ... -->` and `<!-- END GENERATED: skill index -->`
+  lines, from each SKILL.md's front-matter `metadata:` map (two-space keys, one-line
+  values, double-quoted by convention): `area` (`knowledge`, `configuration`,
+  `transactions`, `builds`, `enablement`, `maintenance` or `integrations`), `title` (the
+  router's Skill column and its sort key; `AGENTS.md` sorts by id), `router` (its "I need to..." cell; write a
+  literal `|`, it is escaped) and an optional `index_note` (after the id in `AGENTS.md`).
+  Values follow `analyze_agent_tooling.py`'s front-matter rules, except that a
+  double-quoted value may escape only `"` and `\` (as `\"` and `\\`), with nothing after the
+  closing quote. Missing or unknown metadata, an
+  undecodable value, or a missing or repeated marker is reported and nothing is written.
+  Bytes outside the markers are kept.
+
+It edits lines rather than reloading and dumping YAML, which would drop the manifest's
+comments. Covered by `tests/test_generate_skill_manifest.py`.
+
 **Data source:** `.claude/skill-manifest.yml`
 **Used by:** `.cursor/skills/pmos-integration/SKILL.md`, `pr_gate.py`
 
@@ -121,7 +184,8 @@ Two check modes:
 - **Baseline static checks** (`check`) — stdlib-only, no third-party
   dependencies. Verifies required agent entry points, `scripts/ai/*.py`
   syntax, the stdlib-only import invariant, dependency-guidance messages,
-  manifest high-level keys, generated-reference markers, that every skill
+  manifest high-level keys, that every file the manifest lists under a skill's
+  `auto_generated_subfiles` exists and that its "Auto-generated … by" line names an existing script, that every skill
   sub-file is registered by its parent `SKILL.md`, that the File-Specific Rules
   table is readable, that every rule file is valid UTF-8 and every rule mapped to
   a skill has an `OWNER_KEYWORDS` owner. A stand-alone rule that matches no
@@ -176,12 +240,16 @@ Two check modes:
   — additionally dry-runs `generate_cci_reference.py`, which requires
   PyYAML/CumulusCI. Skipped with clear guidance when PyYAML is absent.
 
-PyYAML, when installed, parses the skill manifest for the `report` subcommand;
+PyYAML, when installed, parses the skill manifest for `check` and `report`;
 without it a line-oriented fallback is used. The fallback recognises skill paths
-only under `.cursor/skills/` and generated sub-files only under
-cci-orchestration — all the current manifest declares — so both give the same
-summary today. `coverage`
-does not read the manifest.
+only under `.cursor/skills/`, and generated sub-files in one form only: a skill's own
+`auto_generated_subfiles:` key (six spaces in) with a one-line flow list, or with one item
+per line eight spaces in, each item a plain path (bare or wholly quoted). Any other line
+naming that key, any item that isn't a plain path, and a backslash anywhere in the manifest
+(only an escape can spell the key without its own text) fails
+`required files` and `generated reference markers` rather than being read in part. With
+PyYAML, so does a manifest it can't parse or a skill whose list isn't a list of paths.
+`coverage` does not read the manifest.
 
 **Outputs:**
 - `docs/analysis/tooling-optimization-report.md` — report (`report`)
@@ -499,7 +567,7 @@ can live at `objectset_source/object-set-N/<Object>.csv`, an *alternative* to th
 pass only** — and only when the plan's top-level `useSeparatedCSVFiles` is `true`; pass 1 always reads
 the root regardless of the flag. Neither qualifier met, the root CSV is still owed. Both gates stay
 conditional on their own reason, so an `Upsert` object with no CSV anywhere still fails;
-`tests/test_sfdmu_csv_expectation.py` pins both directions in 234 cases. Two mechanisms make that
+`tests/test_sfdmu_csv_expectation.py` pins both directions in 238 cases. Two mechanisms make that
 pinning necessary rather than decorative. `_parse_object_configs` keeps only the *first* declaration,
 so reading the operation from the merged config would let a `Readonly` first pass silence a writable
 later pass. And the exemption has to be keyed on the **pass**, not the object: `BillingPolicy` in
@@ -590,7 +658,7 @@ A dependency is probed by really importing it, in a child process, not by `find_
 distinction is not academic: CumulusCI 4.8.1 imported `fs`, which imported `pkg_resources`,
 which a Python 3.12+ venv does not have until setuptools is installed — so `find_spec` called
 that install fine, and the breakage surfaced later as unrelated-looking suite failures.
-(CumulusCI 4.10.1, now pinned, no longer depends on `fs`.) The
+(CumulusCI 4.10.1 dropped `fs`; the pinned 4.11.0 does not use it either.) The
 `cumulusci` entry therefore probes `cumulusci.core.tasks`, the depth a task actually needs,
 and `--requirements` emits `setuptools>=75.4` ahead of the CumulusCI pin whenever a
 selected check needs it — the same pin `prepare-rlm-org.yml` installs. Emitting it is the
@@ -720,7 +788,7 @@ citations) takes under a second, `dockerignore` about three (measured 2026-11-10
 `api_version_pins` (`bump_api_version.py --check`) about one (measured 2026-11-24), and
 `do_not_rules` under a second (measured 2026-11-29).
 
-Verified by `tests/test_pr_gate.py` (939 checks, throwaway repos, no network; it passes in a
+Verified by `tests/test_pr_gate.py` (940 checks, throwaway repos, no network; it passes in a
 detached worktree too, because `skill_manifest` resolves this repo to the checkout it runs in),
 which drives the verdict rather than the helpers. Every mutation below is confirmed to fail the
 suite: a prefix trigger loosened to a substring match, a two-dot diff, a runtime failure
